@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "local.whale.see",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "name": "看完再说",
   "description": "发个B站链接，她真的看完再说话。长视频分段逐段看、逐段记笔记，再从头到尾讲给你听。",
   "author": {
