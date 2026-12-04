@@ -389,12 +389,30 @@ class CredentialConfig(PluginConfigBase):
     dedeuserid: str = Field(default="", json_schema_extra=_cn("DedeUserID", hidden=True))
 
 
+class PermissionConfig(PluginConfigBase):
+    """权限：谁能用会改写全局凭据的命令。"""
+
+    __ui_label__ = "权限"
+    __ui_icon__ = "shield"
+    __ui_order__ = 8
+
+    admin_users: list[str] = Field(
+        default_factory=list,
+        json_schema_extra=_cn(
+            "管理员白名单（QQ号）",
+            "只有名单里的人能用 /see_login、/see_logout（它们会改写全局B站凭据）。"
+            "留空 = 所有人都不能用（安全默认，装完先填自己的 QQ）。"
+            '写法："123456789" 或 "qq:123456789"。',
+        ),
+    )
+
+
 class RuntimeConfig(PluginConfigBase):
     """高级：运行时路径 + 调试。"""
 
     __ui_label__ = "高级"
     __ui_icon__ = "settings-2"
-    __ui_order__ = 8
+    __ui_order__ = 9
 
     ffmpeg_path: str = Field(
         default="",
@@ -421,4 +439,5 @@ class SeeConfig(PluginConfigBase):
     asr: AsrConfig = Field(default_factory=AsrConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     credential: CredentialConfig = Field(default_factory=CredentialConfig)
+    permission: PermissionConfig = Field(default_factory=PermissionConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)

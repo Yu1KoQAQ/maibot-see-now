@@ -1460,6 +1460,58 @@ class SeePlugin(MaiBotPlugin):
             "命令带不带下划线都行：/see login 和 /see_login 一样。",
         ]))
 
+    @staticmethod
+    def _resolve_sender_id(kwargs: Any) -> str:
+        """从命令上下文里拿发送者 ID（QQ号）。
+
+        宿主会把 user_id 作为具名参数传进命令；老路径是
+        message.message_info.user_info.user_id。两层都试，拿不到返回空串
+        （拿不到 = 权限校验按拒绝处理，宁可误拒不误放）。
+        """
+        kwargs = kwargs or {}
+        uid = kwargs.get("user_id")
+        if uid:
+            return str(uid).strip()
+        message = kwargs.get("message")
+        if isinstance(message, dict):
+            user_info = (message.get("message_info") or {}).get("user_info") or {}
+            return str(user_info.get("user_id") or "").strip()
+        return ""
+
+    def _is_login_admin(self, sender_id: str) -> bool:
+        """/see_login、/see_logout 的权限校验：管理员白名单。
+
+        2026-12-04 市场审核阻断项：这两个命令会改写/清空**全局**凭据
+        credential.json，原来没有任何校验 —— 任意群成员或私聊用户触发
+        一下就能把共享的B站登录态删掉，CC 字幕全挂。
+        安全默认：白名单留空 = 谁都不放行（要先去配置页「权限」里填 QQ）。
+        """
+        raw: Any = []
+        try:
+            perm = getattr(self.config, "permission", None)
+            raw = getattr(perm, "admin_users", []) if perm is not None else []
+        except Exception:  # noqa: BLE001 强类型配置未注入时走下一层
+            raw = []
+        if not raw:
+            try:
+                raw = (
+                    self.get_plugin_config_data().get("permission") or {}
+                ).get("admin_users") or []
+            except Exception:  # noqa: BLE001
+                raw = []
+        clean = str(sender_id or "").strip().lower()
+        if clean.startswith("qq:"):
+            clean = clean[3:].strip()
+        if not clean:
+            return False
+        for admin in raw:
+            a = str(admin or "").strip().lower()
+            if a.startswith("qq:"):
+                a = a[3:].strip()
+            if a and a == clean:
+                return True
+        return False
+
     @Command(
         "see_login",
         description="扫码登录B站（取字幕要用）",
@@ -1479,6 +1531,13 @@ class SeePlugin(MaiBotPlugin):
         """
         stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "")
         if not stream_id:
+            return
+        # 2026-12-04 市场审核阻断项：登录会覆盖全局凭据，必须限定管理员。
+        if not self._is_login_admin(self._resolve_sender_id(kwargs)):
+            await self._notice(
+                stream_id,
+                "权限不足：/see_login 只有配置页「权限」白名单里的人能用。",
+            )
             return
         await self._notice(stream_id, "正在申请登录二维码…")
         try:
@@ -1548,6 +1607,14 @@ class SeePlugin(MaiBotPlugin):
             **kwargs: stream_id。
         """
         stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "")
+        # 2026-12-04 市场审核阻断项：登出会直接删除全局凭据，必须限定管理员。
+        if not self._is_login_admin(self._resolve_sender_id(kwargs)):
+            if stream_id:
+                await self._notice(
+                    stream_id,
+                    "权限不足：/see_logout 只有配置页「权限」白名单里的人能用。",
+                )
+            return
         store = getattr(self, "_cred_store", None)
         if store is not None:
             store.clear()

@@ -77,6 +77,10 @@ bili_jct = ""
 buvid3 = ""
 dedeuserid = ""
 
+[permission]
+# 谁能用 /see_login、/see_logout（会改写全局B站凭据）。留空 = 所有人都不能用。
+admin_users = []
+
 [runtime]
 ffmpeg_path = ""
 keep_debug_files = false

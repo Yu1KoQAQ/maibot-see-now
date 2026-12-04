@@ -771,7 +771,9 @@ def test_config_defaults() -> None:
         1 for f in CFG.SeeConfig.model_fields.values()
         for v in f.annotation.model_fields.values() if not (v.json_schema_extra or {}).get("hidden")
     )
-    check_true(f"可见字段不超过 16（实际 {shown}/{total}）", shown <= 16)
+    # 2026-12-04 上调 16→17：新增「权限」分组的管理员白名单（市场审核
+    # 要求 /see_login、/see_logout 必须有权限校验，字段必须可见可配）。
+    check_true(f"可见字段不超过 17（实际 {shown}/{total}）", shown <= 17)
     check_true("可见字段只占少数", shown * 2 < total)
 
 
@@ -1013,6 +1015,39 @@ def test_command_patterns() -> None:
         check_true(f"/see_{word} 命中专用命令", matched_name is not None and matched_name != "see")
 
 
+# ==================== 13. 登录/登出权限（2026-12-04 市场审核阻断项） ====================
+
+
+def test_login_permissions() -> None:
+    """/see_login、/see_logout 的管理员白名单校验。
+
+    这两个命令会改写/清空全局凭据 credential.json，市场审核要求必须有
+    调用者权限校验：白名单命中才放行，白名单空 = 全员拒绝（安全默认）。
+    """
+    import plugin as PL
+
+    src = Path(__file__).with_name("plugin.py").read_text(encoding="utf-8")
+    # 两个命令处理器都要过 _is_login_admin，缺一个都算漏
+    check(
+        "登录登出都有权限校验",
+        src.count("self._is_login_admin(self._resolve_sender_id(kwargs))"),
+        2,
+    )
+
+    inst = PL.SeePlugin.__new__(PL.SeePlugin)
+    inst._plugin_config_data = {"permission": {"admin_users": ["123456", "qq:999888"]}}
+    check("白名单命中", inst._is_login_admin("123456"), True)
+    check("qq前缀命中", inst._is_login_admin("qq:999888"), True)
+    check("名单外拒绝", inst._is_login_admin("654321"), False)
+    check("空发送者拒绝", inst._is_login_admin(""), False)
+
+    inst._plugin_config_data = {"permission": {"admin_users": []}}
+    check("白名单空全员拒绝", inst._is_login_admin("123456"), False)
+
+    inst._plugin_config_data = {}
+    check("无配置段拒绝", inst._is_login_admin("123456"), False)
+
+
 # ==================== 主流程 ====================
 
 
@@ -1035,6 +1070,7 @@ def main() -> int:
         ("配置默认值", test_config_defaults),
         ("插件契约", test_plugin_contract),
         ("命令正则", test_command_patterns),
+        ("登录权限", test_login_permissions),
     ]
     for name, func in tests:
         before = len(FAILED)
