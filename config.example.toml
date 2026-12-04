@@ -1,0 +1,84 @@
+[plugin]
+config_version = "1.0.0"
+enabled = true
+
+# ====== 页面上能看到的设置在前，标「页面不显示」的改这里才生效 ======
+
+[detect]
+trigger_mode = "mention_or_private"   # 群里要@她、私聊直接看 | always | off
+suppress_bare_link_reply = true
+# --- 页面不显示 ---
+cooldown_seconds = 30.0
+ack_first = false
+ack_delay_ms = 800
+ignore_if_annotated = true
+
+[frames]
+read_depth = "standard"   # quick 快速 | standard 标准 | deep 精读
+# --- 页面不显示 ---
+max_frames = 8
+min_frames = 3
+every_seconds = 3.0
+max_scan_frames = 192
+scan_edge_px = 384
+frame_edge_px = 512
+extract_concurrency = 6
+extract_timeout_seconds = 40.0
+min_gap_ratio = 0.5
+layout = "auto"
+auto_sheet_threshold_seconds = 120
+stamp_timestamps = true
+
+[answer]
+style = "brief"   # brief 三句话 | detailed 分点 | deep 细讲
+# --- 页面不显示 ---
+include_timestamps = false
+max_chars = 300
+
+[audio]
+fetch_comments = true
+comment_limit = 12
+# --- 页面不显示 ---
+prefer_subtitle = true
+detect_silence = true
+
+[asr]
+mode = "fallback"   # 有字幕用字幕没字幕才转写 | always | off
+model_size = "small"
+model_name = ""
+# --- 页面不显示 ---
+task_name = "vlm"
+device = "cpu"
+compute_type = "int8"
+asr_timeout_seconds = 300
+asr_max_audio_seconds = 600
+max_output_tokens = 2048
+temperature = 0.2
+
+[budget]
+max_duration_minutes = 180
+daily_video_limit = 30
+daily_token_budget = 200000
+# --- 页面不显示 ---
+long_video_threshold_seconds = 600
+max_scan_output_mb = 60
+prefer_quality = 16
+fallback_quality = 6
+cache_ttl_hours = 24.0
+max_concurrent = 1
+
+[credential]
+# 取 CC 字幕必须要登录态。两种方式二选一：
+#   1. 在会话里发 /see_login 扫码（推荐，凭据存 data/plugins/local.whale.see/credential.json）
+#   2. 手动把浏览器 Cookie 填在下面
+sessdata = ""
+# --- 页面不显示 ---
+bili_jct = ""
+buvid3 = ""
+dedeuserid = ""
+
+[runtime]
+ffmpeg_path = ""
+keep_debug_files = false
+# --- 页面不显示 ---
+stale_after_minutes = 60

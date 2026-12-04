@@ -1,0 +1,1593 @@
+# -*- coding: utf-8 -*-
+"""「看完再说」插件：发个B站链接，她真的看完再说话。
+
+## 一句话
+
+收到链接 → 字幕/转写听懂内容，画面做补充 → 回一段能接话的话 → 删临时文件。
+
+## 两条看的方式（2026-12-02 重构）
+
+- **一次看完**：短视频，或 read_depth=quick。所有帧 + 字幕一次喂给模型。
+- **逐段看**：长视频（read_depth=standard / deep）。按时间切成 N 段，
+  每段单独调一次模型：读这一段的字幕、看这一段的帧、写一段「观看笔记」；
+  最后把全部笔记 + 评论汇总成她要说的话。
+  这样字幕**全读**（不再只读前 1.2 万字），画面密度也高得多。
+
+## 为什么不是「抽几帧看图猜」
+
+画面只能答「长什么样」，答不了「说了啥」。
+**内容在音频里。** 字幕和转写是主力，画面是配料。
+
+## 三个必须避开的冲突
+
+⚠️ **1. 绝不返回 modified_kwargs。**
+宿主的 modified_kwargs 是**整体替换**。content-understanding 插件已经用
+BLOCKING 钩子返回 {"modified_kwargs": {"message": message}} 做注入。
+我们若也返回，谁后跑谁覆盖谁。
+→ 我们走 OBSERVE，只返回 {"action": "continue"}，只发独立消息。
+（Planner 注入钩子是另一个钩子、另一个 kwargs，不冲突。）
+
+⚠️ **2. 钩子里只 create_task，绝不 await 网络。**
+钩子超时会熔断，连续 3 次插件静默消失（arcade 踩过）。
+
+⚠️ **3. 发送必须带 sync_to_maisaka_history=True + maisaka_source_kind=guided_reply。**
+前者不传她「刚说完就忘」，后者不传她「把自己的话当成主人说的」。
+（arcade plugin.py:758 的注释记着这两个坑）
+
+## 数据目录
+
+<instance>/data/plugins/local.whale.see/
+  ├── cache.json    结论缓存
+  ├── budget.json   每日额度
+  ├── models/       ASR 模型（只在开 ASR 时用）
+  └── tmp/          临时文件（看完就删）
+"""
+from __future__ import annotations
+
+import asyncio
+import shutil
+import sys
+import time
+import traceback
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from maibot_sdk import Command, HookHandler, MaiBotPlugin, Tool
+from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
+
+_PLUGIN_DIR = Path(__file__).resolve().parent
+if str(_PLUGIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_DIR))
+
+import audio as AUD  # noqa: E402
+import frames as FR  # noqa: E402
+import linkdetect as LD  # noqa: E402
+import login as LG  # noqa: E402
+import resolve as RS  # noqa: E402
+import stream as ST  # noqa: E402
+import vision as VS  # noqa: E402
+from config import ReadDepth, depth_of  # noqa: E402
+from config import SeeConfig  # noqa: E402
+from store import CachedResult, Store  # noqa: E402
+
+PLUGIN_ID = "local.whale.see"
+
+#: 插件显示名（和 _manifest.json 的 name 保持一致）
+PLUGIN_NAME = "看完再说"
+
+#: 一张拼图几格（4×4）
+SHEET_CELLS = 16
+
+#: 逐段看时同时跑几段（太多会被模型接口限流）
+CHUNK_CONCURRENCY = 2
+
+#: 一帧：路径 + 它在全片里的秒数
+_Frame = tuple[Path, float]
+
+#: 注入 Planner 的标记头，用于幂等替换（每轮重算，命中就先删再加）
+PLANNER_HEADER = "【这条视频链接我已经在看了（不是话题，别接）】"
+
+
+def _make_system_item(text: str) -> dict[str, Any]:
+    """造一条合法的 SystemMessageItem 快照。
+
+    ⚠️ 宿主 `deserialize_context_item_snapshot` 对 `meta` 是**强校验**：
+    `item_id` 非空、`logical_turn_id` 键必须存在（可为 null）、`timestamp` 合法 ISO。
+    少任何一项，整批 items 都会被静默丢掉。照 arcade 的同名函数抄的。
+
+    Args:
+        text: 要注入的文本。
+
+    Returns:
+        dict[str, Any]: 合法的 SystemMessageItem。
+    """
+    return {
+        "item_type": "SystemMessageItem",
+        "meta": {
+            "item_id": "see-%s" % uuid.uuid4().hex,
+            "logical_turn_id": None,
+            "timestamp": datetime.now().astimezone().isoformat(),
+        },
+        "parts": [{"type": "text", "text": text}],
+    }
+
+
+def _item_text(item: Any) -> str:
+    """从一条 context item 里取出纯文本（用于幂等判断）。
+
+    Args:
+        item: context item 字典。
+
+    Returns:
+        str: 拼好的文本；取不到返回空串。
+    """
+    if not isinstance(item, dict):
+        return ""
+    parts = item.get("parts") or item.get("content") or []
+    if isinstance(parts, str):
+        return parts
+    out: list[str] = []
+    for part in parts if isinstance(parts, list) else []:
+        if isinstance(part, dict):
+            out.append(str(part.get("text") or ""))
+        elif isinstance(part, str):
+            out.append(part)
+    return " ".join(out)
+
+#: watch() 失败时返回的那几句人话。工具入口据此判断「到底看没看成」。
+#: ⚠️ 这几个字符串必须和 watch() 里的 return 保持一致，改一处就要改另一处。
+_FAILURE_TEXTS: tuple[str, ...] = (
+    "这个视频我打不开…",
+    "这个视频我下不下来…",
+    "这个我没看成…",
+    "视频我打开了一点，但画面取不出来…",
+    "我这台机器上找不到 ffmpeg，看不了视频…",
+    "我这会儿看不了…",
+)
+
+#: 参考页，B站对 referer 校验很严
+_REFERER = "https://www.bilibili.com/"
+
+
+class SeePlugin(MaiBotPlugin):
+    """让麦麦真的看完视频再说话。"""
+
+    config_model = SeeConfig
+
+    def __init__(self) -> None:
+        """初始化（此时还没有 ctx）。
+
+        ⚠️ 必须调 super().__init__()：基类要初始化 _dynamic_api_components 等
+        注册期字段。漏掉它，宿主在 get_components() 阶段就会 AttributeError，
+        而这个异常发生在第三方 Runner 进程内，会连带把所有第三方插件搞停。
+        """
+        super().__init__()
+        self._store: Store | None = None
+        self._ffmpeg = ""
+        self._semaphore = asyncio.Semaphore(1)
+        #: 逐段看时每段调模型的闸门（见 CHUNK_CONCURRENCY）
+        self._llm_gate = asyncio.Semaphore(CHUNK_CONCURRENCY)
+        self._tasks: set[asyncio.Task] = set()
+        self._cred_store: Any = None
+        #: 正在处理的视频（key -> Task），防止钩子和工具重复跑同一个。
+        self._inflight: dict[str, asyncio.Task] = {}
+        #: 待认领的链接：会话 -> (VideoRef, 时间戳)。
+        #: 群里常见「先发卡片，再单独 @ 一句」，两条消息分开；
+        #: 链接那条没有 @，@ 那条没有链接，谁都触发不了。
+        #: 所以把链接先存着，等后面的 @ 消息来认领。
+        self._pending: dict[str, tuple[Any, float]] = {}
+
+    # ---------------- 生命周期 ----------------
+
+    async def on_load(self) -> None:
+        """注入上下文后建 store、找 ffmpeg、清残留。"""
+        data_dir = self._data_dir()
+        self._store = Store(data_dir)
+        self._cred_store = LG.CredentialStore(data_dir / "credential.json")
+        self._ffmpeg = ST.find_ffmpeg(str(self._cfg().runtime.ffmpeg_path), self.ctx.logger)
+        concurrency = max(1, int(self._cfg().budget.max_concurrent))
+        self._semaphore = asyncio.Semaphore(concurrency)
+        self._clean_stale(data_dir)
+        if self._ffmpeg:
+            self.ctx.logger.info(
+                "看视频已加载：ffmpeg=%s，看多细=%s，转写模式=%s",
+                self._ffmpeg, self._cfg().frames.read_depth, self._cfg().asr.mode,
+            )
+        else:
+            self.ctx.logger.warning("看视频已加载，但没有可用的 ffmpeg：视频解析会返回明确错误而不是静默降级")
+
+    async def on_unload(self) -> None:
+        """卸载：取消后台任务。"""
+        for task in list(self._tasks):
+            task.cancel()
+        self._tasks.clear()
+        self.ctx.logger.info("看视频已卸载")
+
+    async def on_config_update(self, scope: str, config_data: dict, version: str) -> None:
+        """配置热更新。
+
+        Args:
+            scope: 作用域。
+            config_data: 新配置。
+            version: 版本。
+        """
+        self.ctx.logger.info("看视频配置更新：scope=%s version=%s", scope, version)
+        if scope in ("self", ""):
+            self._semaphore = asyncio.Semaphore(max(1, int(self._cfg().budget.max_concurrent)))
+
+    # ---------------- 内部工具 ----------------
+
+    def _cfg(self) -> SeeConfig:
+        """读强类型配置，异常时用原始字典兜底。
+
+        Returns:
+            SeeConfig: 配置实例。
+        """
+        try:
+            return self.config  # type: ignore[return-value]
+        except Exception:  # noqa: BLE001
+            self.set_plugin_config(self.get_plugin_config_data())
+            return self.config  # type: ignore[return-value]
+
+    def _credential(self) -> Any:
+        """构造 B站凭据对象（取字幕要用）。
+
+        ⚠️ **未登录拿不到 CC 字幕**（2026-12-02 实测：四个视频 subtitle 全为空）。
+        没填 SESSDATA 就返回 None，取字幕会静默失败，然后按 fallback 走转写或纯画面。
+
+        Returns:
+            Any: 填了 SESSDATA 返回简易凭据对象，否则 None。
+        """
+        # 优先级：扫码登录存的 > 配置里手填的
+        store = getattr(self, "_cred_store", None)
+        if store is not None:
+            saved = store.load()
+            if saved is not None and saved.ok:
+                return saved
+
+        cfg = self._cfg().credential
+        if not str(cfg.sessdata or "").strip():
+            return None
+
+        class _SimpleCred:
+            """够 _cookie_header 用的最小凭据。"""
+
+            def __init__(self) -> None:
+                """从配置读四个字段。"""
+                self.sessdata = str(cfg.sessdata or "")
+                self.bili_jct = str(cfg.bili_jct or "")
+                self.buvid3 = str(cfg.buvid3 or "")
+                self.dedeuserid = str(cfg.dedeuserid or "")
+
+        return _SimpleCred()
+
+    def _data_dir(self) -> Path:
+        """插件持久化目录。
+
+        Returns:
+            Path: 目录路径。
+        """
+        try:
+            base = Path(str(self.ctx.paths.plugin_data_dir))
+        except Exception:  # noqa: BLE001
+            base = Path.cwd() / "data" / "plugins" / PLUGIN_ID
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+
+    def _clean_stale(self, data_dir: Path) -> None:
+        """清掉过期的临时目录。
+
+        finally 挡不住进程被杀的情况，这是兜底。
+
+        Args:
+            data_dir: 数据目录。
+        """
+        tmp_root = data_dir / "tmp"
+        if not tmp_root.exists():
+            return
+        limit = float(self._cfg().runtime.stale_after_minutes) * 60.0
+        now = time.time()
+        for child in tmp_root.iterdir():
+            try:
+                if child.is_dir() and (now - child.stat().st_mtime) > limit:
+                    shutil.rmtree(child, ignore_errors=True)
+            except Exception:  # noqa: BLE001
+                continue
+
+    async def _speak(self, stream_id: str, text: str) -> None:
+        """发一条**她说的**消息（会进她的对话历史）。
+
+        用在「我看完了，这个视频讲的是…」这类**属于她的话**上。
+        传 sync_to_maisaka_history=True + guided_reply，她下一轮才知道自己说过。
+
+        Args:
+            stream_id: 目标会话。
+            text: 文本。
+        """
+        await self._send(stream_id, text, sync=True)
+
+    async def _notice(self, stream_id: str, text: str) -> None:
+        """发一条**系统回执**（不进她的对话历史）。
+
+        ⚠️ 2026-12-02 修（主人现场：「为什么命令的消息她自己能看到」）：
+
+        原来所有输出都走 sync_to_maisaka_history=True，于是
+        「正在申请登录二维码…」「用B站手机客户端扫码…」这些**给用户看的操作回执**
+        全都进了她的上下文。后果有两个：
+          1. 她下一轮会读到「我正在申请二维码」，以为自己真说过这句话；
+          2. 这类回执挤占上下文，还可能被 Planner 当成聊天内容接着往下聊。
+
+        区分标准很简单：
+          · 这句话是**她想说的**（看完视频的评价）→ _speak，进历史；
+          · 这句话是**系统在告诉用户发生了什么**（二维码、状态、报错）→ _notice，不进。
+
+        Args:
+            stream_id: 目标会话。
+            text: 文本。
+        """
+        await self._send(stream_id, text, sync=False)
+
+    async def _send(self, stream_id: str, text: str, *, sync: bool) -> None:
+        """统一的发送实现。
+
+        Args:
+            stream_id: 目标会话。
+            text: 文本。
+            sync: 是否同步进 Maisaka 对话历史。
+        """
+        # ⚠️ 2026-12-03 现场：分析跑完了（vlm 返回 169 字），但消息没发出去，
+        # 日志里连一条发送记录都没有。原来这里空 stream_id/text 是**静默 return**，
+        # 出问题完全看不见。现在每一步都留痕。
+        if not stream_id:
+            self.ctx.logger.warning("看视频：发送跳过——stream_id 为空（text %d 字）", len(text or ""))
+            return
+        if not text:
+            self.ctx.logger.warning("看视频：发送跳过——text 为空（stream %s）", stream_id[:12])
+            return
+        try:
+            await self.ctx.call_capability(
+                "send.text",
+                text=text,
+                stream_id=stream_id,
+                sync_to_maisaka_history=sync,
+                maisaka_source_kind="guided_reply" if sync else "plugin_send",
+            )
+            self.ctx.logger.info("看视频：已发送 %d 字到 %s（sync=%s）", len(text), stream_id[:12], sync)
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.warning("看视频：发送失败（已忽略）%s", exc)
+
+    def _spawn(self, coro: Any) -> None:
+        """把协程丢到后台跑，并记账以便卸载时取消。
+
+        Args:
+            coro: 协程对象。
+        """
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    # ---------------- 核心流程 ----------------
+
+    async def watch(
+        self, ref: LD.VideoRef, stream_id: str, *, ask: str = ""
+    ) -> tuple[str, bool]:
+        """看一个视频。
+
+        Args:
+            ref: 视频引用。
+            stream_id: 回哪个会话。
+            ask: 用户的具体问题（可选）。
+
+        Returns:
+            tuple[str, bool]:（要说的话, 是不是这次真的看了）。
+            **fresh=False 表示命中缓存**——调用方不该再发一遍，
+            那份答案已经发出去过了。
+        """
+        cfg = self._cfg()
+        store = self._store
+        if store is None:
+            return "我这会儿看不了…", True
+
+        # ① 缓存
+        cached = store.get(ref.key, cfg.budget.cache_ttl_hours)
+        if cached is not None and cached.answer:
+            self.ctx.logger.info("看视频：缓存命中 %s（不再重复发送）", ref.key)
+            # ⚠️ fresh=False：这份答案之前已经发过了。
+            # 2026-12-03 现场：同一条链接触发两次 _handle，
+            # 第一次跑完 + 发出去，第二次命中缓存又把同一段话发了一遍。
+            return cached.answer, False
+
+        # ①.5 去重：同一个视频正在处理中，就等它，别再跑一遍。
+        #
+        # ⚠️ 2026-12-02 现场：私聊里发链接，**钩子和 Planner 工具会同时触发**——
+        # 钩子 15:38:37 失败发出「这个我没看成」，工具 15:38:54 才成功。
+        # 用户看到的是失败那句，以为没看成，其实另一条路径成了。
+        # 两条路径跑同一个视频，既浪费 token 又互相打架。
+        existing = self._inflight.get(ref.key)
+        if existing is not None and not existing.done():
+            self.ctx.logger.info("看视频：%s 正在处理中，等它", ref.key)
+            try:
+                answer = await asyncio.shield(existing)
+                # ⚠️ fresh=False：结果由先到的那个调用方负责发，
+                # 等待者只拿答案，不再发一遍（否则就是两条一样的消息）。
+                return answer, False
+            except Exception:  # noqa: BLE001
+                pass
+
+        # ② 预算
+        reason = store.check_budget(cfg.budget.daily_video_limit, cfg.budget.daily_token_budget)
+        if reason:
+            return reason, True
+
+        if not self._ffmpeg:
+            return "我这台机器上找不到 ffmpeg，看不了视频…", True
+
+        async with self._semaphore:
+            workdir = self._data_dir() / "tmp" / uuid.uuid4().hex
+            # 把整条流水线包成 task 并登记，让并发的第二个调用能等到同一个结果。
+            task: asyncio.Task = asyncio.create_task(
+                self._run_pipeline(ref, stream_id, workdir, ask, cfg, store)
+            )
+            self._inflight[ref.key] = task
+            try:
+                # 走完整流水线 = 这次真的看了，fresh=True
+                return await task, True
+            finally:
+                self._inflight.pop(ref.key, None)
+
+    async def _run_pipeline(
+        self,
+        ref: LD.VideoRef,
+        stream_id: str,
+        workdir: Path,
+        ask: str,
+        cfg: SeeConfig,
+        store: Store,
+    ) -> str:
+        """跑流水线并把异常翻译成人话（返回纯文本，fresh 由调用方判定）。
+
+        Args:
+            ref: 视频引用。
+            stream_id: 会话。
+            workdir: 临时目录。
+            ask: 用户问题。
+            cfg: 配置。
+            store: 存储。
+
+        Returns:
+            str: 要说的话。
+        """
+        try:
+            workdir.mkdir(parents=True, exist_ok=True)
+            return await self._pipeline(ref, stream_id, workdir, ask, cfg, store)
+        except RS.ResolveError as exc:
+            self.ctx.logger.warning("看视频：解析失败 %s %s", ref.key, exc)
+            # 失败就直说，不编理由、不让对方猜原因。
+            # 失败次数仍记在 store 里（供 /see status 查看），但不进对话。
+            store.record_failure()
+            return "这个视频我打不开…"
+        except ST.StreamError as exc:
+            self.ctx.logger.warning("看视频：取帧失败 %s %s", ref.key, exc)
+            store.record_failure()
+            return "这个视频我下不下来…"
+        except VS.VisionError as exc:
+            self.ctx.logger.warning("看视频：模型调用失败 %s %s", ref.key, exc)
+            store.record_failure()
+            return "这个我没看成…"
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.error("看视频：未预期错误 %s %s\n%s", ref.key, exc, traceback.format_exc())
+            store.record_failure()
+            return "这个我没看成…"
+        finally:
+            if not cfg.runtime.keep_debug_files:
+                shutil.rmtree(workdir, ignore_errors=True)
+
+    async def _pipeline(
+        self,
+        ref: LD.VideoRef,
+        stream_id: str,
+        workdir: Path,
+        ask: str,
+        cfg: SeeConfig,
+        store: Store,
+    ) -> str:
+        """完整流水线：解析 → 听懂 → 看画面 → 生成回答。
+
+        Args:
+            ref: 视频引用。
+            stream_id: 会话。
+            workdir: 临时目录。
+            ask: 用户问题。
+            cfg: 配置。
+            store: 存储。
+
+        Returns:
+            str: 要说的话。
+        """
+        # ① 解析元信息 + 字幕 + 直链
+        info = await RS.resolve(
+            ref,
+            self._credential(),
+            quality=int(cfg.budget.prefer_quality),
+            want_subtitle=bool(cfg.audio.prefer_subtitle),
+            want_url=True,
+        )
+
+        max_duration = max(1, int(cfg.budget.max_duration_minutes)) * 60
+        if info.duration > max_duration:
+            # 只说事实，不加「你挑个短点的」——那是使唤人，不是她的语气。
+            return f"《{info.title}》有 {int(info.duration // 60)} 分钟，太长了。"
+
+        # ② 听懂内容（字幕 → ASR → 声音结构）
+        # ⚠️ **有字幕就完全不碰音频**：不取音频流、不下载、不转写。字幕已经是逐句原文。
+        audio_url = ""
+        asr_mode = str(cfg.asr.mode or "fallback").strip().lower()
+        need_asr = asr_mode == "always" or (asr_mode == "fallback" and not info.has_subtitle)
+        if need_asr:
+            audio_url = await RS.fetch_dash_audio(info, self._credential())
+
+        transcript = await AUD.understand(
+            subtitle_lines=info.subtitle_lines,
+            duration=info.duration,
+            audio_url=audio_url,
+            ffmpeg=self._ffmpeg,
+            workdir=workdir,
+            asr_mode=asr_mode,
+            model_size=str(cfg.asr.model_size),
+            device=str(cfg.asr.device),
+            compute_type=str(cfg.asr.compute_type),
+            download_root=self._data_dir() / "models",
+            asr_timeout=float(cfg.asr.asr_timeout_seconds),
+            max_audio_seconds=int(cfg.asr.asr_max_audio_seconds),
+            detect_silence_flag=bool(cfg.audio.detect_silence),
+            logger=self.ctx.logger,
+        )
+
+        # ②.5 取热门评论（补视频本身没有的信息）
+        comments: list[str] = []
+        if cfg.audio.fetch_comments and int(cfg.audio.comment_limit) > 0:
+            comments = await RS.fetch_comments(
+                info,
+                self._credential(),
+                limit=int(cfg.audio.comment_limit),
+            )
+            self.ctx.logger.info("看视频：取到 %d 条评论", len(comments))
+
+        # ③ 抽帧：等间隔 + 自动放宽，覆盖全片
+        #
+        # 关键一句（照 dsh-bilibili-video-summary）：「视频过长时插件会自动放宽间隔以覆盖全片」。
+        # 不是降 fps 硬扫几千帧，而是保证总帧数恒定、用更稀的间隔覆盖全片。
+        depth = depth_of(cfg.frames.read_depth)
+        every = self._plan_interval(info.duration, depth, cfg)
+        total = max(1, min(int(info.duration / every) if info.duration > 0 else 1, depth.scan_frames))
+        stamps = [round(i * every + every / 2, 2) for i in range(total)]
+
+        # ⚠️ **并发 seek，不顺序扫全片**。
+        # 顺序扫全片是 O(时长) 的：116 分钟要 325 秒，还超了 300s 超时。
+        # -hwaccel auto 完全没加速——瓶颈是下载，不是解码。
+        # 改成并发 seek：每个时间点单独 range 请求，O(帧数)，与视频多长无关。
+        self.ctx.logger.info(
+            "看视频：%s 并发取 %d 帧（间隔 %.1fs，档位 %s）", ref.key, total, every, depth.label,
+        )
+        frame_paths = await ST.extract_many(
+            self._ffmpeg,
+            info.direct_url,
+            stamps,
+            workdir / "scan",
+            edge_px=int(cfg.frames.scan_edge_px),
+            concurrency=int(cfg.frames.extract_concurrency),
+            timeout=float(cfg.frames.extract_timeout_seconds),
+            referer=_REFERER,
+            logger=self.ctx.logger,
+        )
+        if not frame_paths:
+            return "这个视频我下不下来…"
+
+        # ④ 过滤空白帧 + 打时间戳
+        frames = self._prepare_frames(frame_paths, stamps, cfg)
+        if not frames:
+            return "视频我打开了一点，但画面取不出来…"
+
+        # ⑤ 看：一次看完 or 逐段看
+        common = dict(
+            title=info.title, owner=info.owner, duration=info.duration,
+            transcript_source=transcript.source, has_speech=transcript.has_speech,
+        )
+        if depth.chunk_seconds > 0 and info.duration > depth.chunk_seconds:
+            result, answer, used_frames = await self._read_in_chunks(
+                frames, transcript, comments, ask, cfg, depth, every, workdir, **common,
+            )
+        else:
+            result, answer, used_frames = await self._read_once(
+                frames, transcript, comments, ask, cfg, every, workdir, **common,
+            )
+
+        # ⑥ 记账 + 缓存
+        self.ctx.logger.info(
+            "看视频：%s vlm 返回 %d 字（%d 张图，约 %d token）：%s",
+            ref.key, len(answer), used_frames, result.tokens_estimate,
+            answer[:80].replace("\n", " "),
+        )
+        store.record(result.tokens_estimate)
+        store.put(
+            CachedResult(
+                key=ref.key,
+                title=info.title,
+                answer=answer,
+                style=str(cfg.answer.style),
+                source=transcript.source,
+                frames=used_frames,
+                tokens=result.tokens_estimate,
+            )
+        )
+        return answer
+
+    # ---------------- 流水线零件 ----------------
+
+    def _plan_interval(self, duration: float, depth: ReadDepth, cfg: SeeConfig) -> float:
+        """算抽帧间隔：帧数不超过档位的 scan_frames，超了就等比放宽。
+
+        Args:
+            duration: 视频时长（秒）。
+            depth: 档位。
+            cfg: 配置（取 every_seconds 作为基准间隔）。
+
+        Returns:
+            float: 间隔秒。
+        """
+        every = max(0.5, float(cfg.frames.every_seconds))
+        if duration > 0 and int(duration / every) > depth.scan_frames:
+            relaxed = duration / depth.scan_frames
+            self.ctx.logger.info(
+                "看视频：时长 %.0fs，间隔 %.1fs -> %.1fs（帧数上限 %d）",
+                duration, every, relaxed, depth.scan_frames,
+            )
+            every = max(0.5, relaxed)
+        return every
+
+    @staticmethod
+    def _prepare_frames(frame_paths: list[Path], stamps: list[float], cfg: SeeConfig) -> list[_Frame]:
+        """过滤空白帧，打时间戳，返回 (路径, 秒数)。
+
+        ⚠️ 先过滤再打戳：序号要按**过滤后**的顺序编，否则模型看到 #1 #3 #5 会以为漏了。
+
+        Args:
+            frame_paths: 抽出来的帧。
+            stamps: 每帧对应的秒数（按文件名序号索引）。
+            cfg: 配置。
+
+        Returns:
+            list[tuple[Path, float]]: 非空白帧及其秒数，按时间顺序。
+        """
+        out: list[_Frame] = []
+        for path in frame_paths:
+            if FR.is_blank(path):
+                continue
+            try:
+                idx = int(path.stem.split('_')[-1]) if '_' in path.stem else len(out)
+            except ValueError:
+                idx = len(out)
+            ts = stamps[idx] if 0 <= idx < len(stamps) else 0.0
+            if cfg.frames.stamp_timestamps:
+                FR.stamp(path, len(out) + 1, ts)
+            out.append((path, ts))
+        return out
+
+    @staticmethod
+    def _select(frames: list[_Frame], want: int, every: float) -> list[_Frame]:
+        """按变化量精选到 want 张（保持时间顺序）。
+
+        不足 want 张就原样返回；精选失败也原样返回（宁可多送，不可不看）。
+
+        Args:
+            frames: (路径, 秒数) 列表。
+            want: 想要几张。
+            every: 抽帧间隔（给打分换算用）。
+
+        Returns:
+            list[tuple[Path, float]]: 精选后的帧。
+        """
+        if len(frames) <= want:
+            return frames
+        scores = FR.score_frames([p for p, _ in frames], fps=1.0 / max(0.5, every))
+        picked = {s.index for s in FR.pick_frames(scores, want, 1)}
+        selected = [f for i, f in enumerate(frames) if i in picked]
+        return selected or frames
+
+    @staticmethod
+    def _sheet_up(frames: list[_Frame], workdir: Path, tag: str) -> list[Path]:
+        """把帧按 16 张一组拼成 4×4 拼图。
+
+        Args:
+            frames: (路径, 秒数) 列表（已按时间排序）。
+            workdir: 输出目录。
+            tag: 文件名前缀。
+
+        Returns:
+            list[Path]: 拼图路径；拼图失败退回逐帧。
+        """
+        if len(frames) <= 1:
+            return [p for p, _ in frames]
+        sheets: list[Path] = []
+        for start in range(0, len(frames), SHEET_CELLS):
+            chunk = frames[start:start + SHEET_CELLS]
+            out = workdir / f"{tag}_sheet_{start // SHEET_CELLS + 1:02d}.jpg"
+            if FR.build_sheet([p for p, _ in chunk], out, cols=4):
+                sheets.append(out)
+        return sheets or [p for p, _ in frames]
+
+    async def _read_once(
+        self,
+        frames: list[_Frame],
+        transcript: Any,
+        comments: list[str],
+        ask: str,
+        cfg: SeeConfig,
+        every: float,
+        workdir: Path,
+        **meta: Any,
+    ) -> tuple[VS.VisionResult, str, int]:
+        """一次看完（短视频 / quick 档）。
+
+        排版自动选：短视频帧数少，逐帧发看得更清楚；长视频帧多，拼图才不烧 token。
+
+        Args:
+            frames: 全部非空白帧。
+            transcript: 转写结果。
+            comments: 热门评论。
+            ask: 用户问题。
+            cfg: 配置。
+            every: 抽帧间隔。
+            workdir: 临时目录。
+            **meta: title / owner / duration / transcript_source / has_speech。
+
+        Returns:
+            tuple: (结果, 回答, 送了几张图)。
+        """
+        want = max(1, int(cfg.frames.max_frames))
+        picked = self._select(frames, want, every)
+
+        layout = str(cfg.frames.layout or "auto").strip().lower()
+        if layout == "auto":
+            threshold = int(cfg.frames.auto_sheet_threshold_seconds)
+            layout = "sheet" if float(meta["duration"]) > threshold else "multi"
+            self.ctx.logger.info(
+                "看视频：时长 %.0fs %s 阈值 %ds，自动选 %s",
+                float(meta["duration"]), "超过" if float(meta["duration"]) > threshold else "不超过",
+                threshold, layout,
+            )
+        images: list[Path] = [p for p, _ in picked]
+        if layout == "sheet":
+            images = self._sheet_up(picked, workdir, "full")
+        if len(images) < len(picked):
+            self.ctx.logger.info("看视频：%d 帧拼成 %d 张 4×4 图", len(picked), len(images))
+
+        prompt = VS.build_prompt(
+            transcript=AUD.timed_text(transcript),
+            transcript_truncated=transcript.truncated,
+            frame_count=len(images),
+            comments=comments,
+            style=str(cfg.answer.style),
+            include_timestamps=bool(cfg.answer.include_timestamps),
+            max_chars=int(cfg.answer.max_chars),
+            **meta,
+        )
+        if ask:
+            prompt += f"\n另外，对方还问了：{ask}"
+
+        self.ctx.logger.info("看视频：调 vlm（%d 张图，prompt %d 字）", len(images), len(prompt))
+        result = await VS.describe(
+            self.ctx,
+            images,
+            prompt=prompt,
+            task_name=str(cfg.asr.task_name),
+            model_name=str(cfg.asr.model_name),
+            max_output_tokens=int(cfg.asr.max_output_tokens),
+            temperature=float(cfg.asr.temperature),
+        )
+        return result, self._cap(result.text.strip(), cfg), len(images)
+
+    async def _read_in_chunks(
+        self,
+        frames: list[_Frame],
+        transcript: Any,
+        comments: list[str],
+        ask: str,
+        cfg: SeeConfig,
+        depth: ReadDepth,
+        every: float,
+        workdir: Path,
+        **meta: Any,
+    ) -> tuple[VS.VisionResult, str, int]:
+        """逐段看（长视频 / standard、deep 档）。
+
+        每段：这一段的字幕 + 这一段精选的帧（拼图）→ 观看笔记。
+        最后：全部笔记 + 评论 → 汇总（纯文本，不送图）。
+
+        某一段调用失败不致命：跳过它，汇总时说明「这几段没看成」。
+        全部失败才算失败（抛 VisionError）。
+
+        Args:
+            frames: 全部非空白帧。
+            transcript: 转写结果。
+            comments: 热门评论。
+            ask: 用户问题。
+            cfg: 配置。
+            depth: 档位。
+            every: 抽帧间隔。
+            workdir: 临时目录。
+            **meta: title / owner / duration / transcript_source / has_speech。
+
+        Returns:
+            tuple: (结果, 回答, 送了几张图)。
+        """
+        duration = float(meta["duration"])
+        n = max(2, int(duration // depth.chunk_seconds) + (1 if duration % depth.chunk_seconds else 0))
+        n = min(n, depth.max_chunks)
+        bounds = [duration * i / n for i in range(n + 1)]
+        self.ctx.logger.info(
+            "看视频：逐段看 %d 段（每段约 %.0f 分钟，每段最多 %d 帧）",
+            n, depth.chunk_seconds / 60, depth.frames_per_chunk,
+        )
+
+        async def one(i: int) -> tuple[int, float, float, VS.VisionResult] | None:
+            """看第 i 段（从 0 起）。失败返回 None。"""
+            start, end = bounds[i], bounds[i + 1]
+            last = i == n - 1
+            seg = [f for f in frames if start <= f[1] < end or (last and f[1] >= start)]
+            seg_lines = AUD.lines_between(transcript, start, end)
+            if last:  # 最后一段把结尾之后残留的字幕行也收进来
+                seg_lines += [(ts, t) for ts, t in transcript.lines if ts >= end]
+            text, truncated = AUD.format_lines(seg_lines, depth.chars_per_chunk)
+            picked = self._select(seg, depth.frames_per_chunk, every)
+            images = self._sheet_up(picked, workdir, f"seg{i + 1:02d}")
+            prompt = VS.build_chunk_prompt(
+                index=i + 1, total=n, start=start, end=end,
+                transcript=text, transcript_truncated=truncated,
+                frame_count=len(images), notes_chars=depth.notes_chars, **meta,
+            )
+            async with self._llm_gate:
+                result = await VS.describe(
+                    self.ctx,
+                    images,
+                    prompt=prompt,
+                    task_name=str(cfg.asr.task_name),
+                    model_name=str(cfg.asr.model_name),
+                    max_output_tokens=int(cfg.asr.max_output_tokens),
+                    temperature=float(cfg.asr.temperature),
+                    tokens_per_image=VS.TOKENS_PER_SHEET,
+                )
+            self.ctx.logger.info(
+                "看视频：第 %d/%d 段 %s–%s 笔记 %d 字（%d 张图，约 %d token）",
+                i + 1, n, VS.fmt_ts(start), VS.fmt_ts(end),
+                len(result.text), len(images), result.tokens_estimate,
+            )
+            return i, start, end, result
+
+        async def guarded(i: int) -> tuple[int, float, float, VS.VisionResult] | None:
+            """把异常吞成 None——一段失败不该拖垮全片。"""
+            try:
+                return await one(i)
+            except VS.VisionError as exc:
+                self.ctx.logger.warning("看视频：第 %d/%d 段失败（跳过）%s", i + 1, n, exc)
+                return None
+
+        done = await asyncio.gather(*(guarded(i) for i in range(n)))
+        ok = [item for item in done if item is not None]
+        if not ok:
+            raise VS.VisionError("逐段看：所有分段都失败了")
+        notes = [(start, end, r.text) for _i, start, end, r in ok]
+        seen = {item[0] for item in ok}
+        unread = [(bounds[i], bounds[i + 1]) for i in range(n) if i not in seen]
+        used = sum(r.frames for _i, _s, _e, r in ok)
+
+        summary = VS.build_summary_prompt(
+            notes=notes, comments=comments, unread=unread, ask=ask,
+            style=str(cfg.answer.style),
+            include_timestamps=bool(cfg.answer.include_timestamps),
+            max_chars=int(cfg.answer.max_chars),
+            title=meta["title"], owner=meta["owner"], duration=meta["duration"],
+        )
+        self.ctx.logger.info("看视频：汇总 %d 段笔记（%d 字）", len(notes), len(summary))
+        final = await VS.describe(
+            self.ctx,
+            [],
+            prompt=summary,
+            task_name=str(cfg.asr.task_name),
+            model_name=str(cfg.asr.model_name),
+            max_output_tokens=int(cfg.asr.max_output_tokens),
+            temperature=float(cfg.asr.temperature),
+        )
+        total = final
+        for _i, _s, _e, r in ok:
+            total = total + r
+        return total, self._cap(final.text.strip(), cfg), used
+
+    @staticmethod
+    def _cap(answer: str, cfg: SeeConfig) -> str:
+        """按风格截断回答。
+
+        ⚠️ 原来不分风格一律截到 max_chars×2（600 字），deep 档的「细讲」被砍没了。
+        现在：brief 截 2 倍，detailed 截 4 倍，deep 不截（靠 max_output_tokens 兜底）。
+
+        Args:
+            answer: 模型输出。
+            cfg: 配置。
+
+        Returns:
+            str: 截断后的回答。
+        """
+        limit = int(cfg.answer.max_chars)
+        if limit <= 0:
+            return answer
+        style = str(cfg.answer.style)
+        if style == "deep":
+            return answer
+        cap = limit * (4 if style == "detailed" else 2)
+        return answer[:cap] if len(answer) > cap else answer
+
+    # ---------------- 钩子 ----------------
+
+    @HookHandler(
+        "chat.receive.after_process",
+        name="see_link_watcher",
+        description="认出聊天里的B站视频链接，后台看完再回话",
+        mode=HookMode.OBSERVE,
+        order=HookOrder.NORMAL,
+        # ⚠️ 2026-12-02 修：200ms 偶发超时（21:52:24 熔断 1/3）。
+        # 钩子只做字符串匹配 + create_task，正常 <10ms；
+        # 但首次调用要导入模块、读配置，冷启动会慢。
+        # 放宽到 500ms——离熔断阈值（连续 3 次）还远，
+        # 又不至于让真正卡住的钩子拖太久。
+        timeout_ms=500,
+        error_policy=ErrorPolicy.SKIP,
+    )
+    async def on_message(self, **kwargs: Any) -> dict[str, Any]:
+        """认出链接就起后台任务，0 毫秒返回。
+
+        ⚠️ 不返回 modified_kwargs（见模块 docstring 第 1 条）。
+        ⚠️ 只 create_task，不 await（第 2 条）。
+
+        Args:
+            **kwargs: 宿主传入的消息上下文。
+
+        Returns:
+            dict[str, Any]: 恒为 {"action": "continue"}。
+        """
+        try:
+            cfg = self._cfg()
+            if not cfg.plugin.enabled or cfg.detect.trigger_mode == "off":
+                return {"action": "continue"}
+
+            message = kwargs.get("message")
+            if not isinstance(message, dict):
+                return {"action": "continue"}
+            if message.get("is_notify"):
+                return {"action": "continue"}
+
+            text = self._text_of(message)
+            if not text:
+                return {"action": "continue"}
+
+            message_info = message.get("message_info") or {}
+            is_group = bool(message_info.get("group_info"))
+            stream_key = str(
+                message.get("stream_id")
+                or message.get("session_id")
+                or kwargs.get("stream_id")
+                or ""
+            )
+
+            ref = LD.find_video(text)
+            addressed = self._addressed(text, message, is_group, cfg)
+
+            # ⚠️ 2026-12-02 修（群聊偶发不触发）：
+            #
+            # 原来的逻辑有个洞：链接和 @ 在**同一条消息**里，但 _addressed 没认出 @ 时，
+            #   · 不满足 `ref is not None and not addressed` 的第一个分支？满足，会被存进 _pending
+            #   · 然后 return，**这条消息自己再也不会被处理**
+            #   · 后面也没有「同一条消息里既有链接又有 @」的补救路径
+            #
+            # 现在加一条兜底：消息里**确实有 at 段**（哪怕 is_bot_self 没匹配上），
+            # 就当成「可能是在叫我」，直接处理。宁可多看一个，也别漏。
+            if ref is not None and not addressed:
+                has_at_segment = self._has_at_segment(message)
+                if has_at_segment:
+                    self.ctx.logger.info(
+                        "看视频：%s 有 at 段但没匹配到 bot，按「可能叫我」处理", ref.key
+                    )
+                    addressed = True
+
+            if ref is not None and not addressed:
+                # 有链接但确实没 @：先存着，等后面那条 @ 消息来认领。
+                # 群里常见「先发小程序卡片，再单独发 @鲸鲸」两条消息。
+                if stream_key:
+                    # 写入时顺带清掉过期的（审查 S3：没人 @ 的链接会永久留在内存）
+                    now_ts = time.time()
+                    stale = [k for k, (_r, t) in self._pending.items() if now_ts - t > 300.0]
+                    for k in stale:
+                        self._pending.pop(k, None)
+                    self._pending[stream_key] = (ref, now_ts)
+                    self.ctx.logger.info("看视频：链接先存着等 @ %s", ref.key)
+                return {"action": "continue"}
+
+            if ref is None:
+                # 这条没有链接。如果是 @ 了自己，就看有没有刚存的链接可以认领。
+                if not is_group or not self._addressed(text, message, is_group, cfg):
+                    return {"action": "continue"}
+                claimed = self._pending.pop(stream_key, None) if stream_key else None
+                if claimed is None:
+                    return {"action": "continue"}
+                saved_ref, saved_at = claimed
+                # 只认领 60 秒内发的链接，太旧的可能是别的话题
+                if time.time() - saved_at > 60.0:
+                    return {"action": "continue"}
+                self.ctx.logger.info("看视频：认领之前的链接 %s", saved_ref.key)
+                ref = saved_ref
+
+            stream_id = str(
+                message.get("stream_id")
+                or message.get("session_id")
+                or kwargs.get("stream_id")
+                or ""
+            )
+            if not stream_id:
+                return {"action": "continue"}
+
+            store = self._store
+            if store is not None:
+                left = store.cooldown_left(float(cfg.detect.cooldown_seconds))
+                if left > 0:
+                    return {"action": "continue"}
+
+            self._spawn(self._handle(ref, stream_id, cfg))
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.warning("看视频：钩子异常（已忽略）%s", exc)
+        return {"action": "continue"}
+
+    async def _handle(self, ref: LD.VideoRef, stream_id: str, cfg: SeeConfig) -> None:
+        """后台任务：可选先应答，再跑流水线。
+
+        Args:
+            ref: 视频引用。
+            stream_id: 会话。
+            cfg: 配置。
+        """
+        ack_task: asyncio.Task | None = None
+        if cfg.detect.ack_first:
+            ack_task = asyncio.create_task(self._ack_later(stream_id, cfg))
+        # ⚠️ 2026-12-03 现场：vlm 返回 175 字之后，日志里既没有「已发送」
+        # 也没有任何报错——`_handle` 静默结束了。
+        # 这条链路上有三个可能的断点（watch 抛错 / fresh=False / _speak 没跑），
+        # 全部留痕，下次一看就知道断在哪。
+        self.ctx.logger.info("看视频：_handle 开始 %s → %s", ref.key, stream_id[:12])
+        try:
+            answer, fresh = await self.watch(ref, stream_id)
+            self.ctx.logger.info("看视频：_handle 拿到结果 %s（%d 字，fresh=%s）", ref.key, len(answer or ""), fresh)
+            # ⚠️ 只有「这次真的看了」才发；缓存命中说明之前已经发过。
+            if fresh:
+                await self._speak(stream_id, answer)
+            else:
+                self.ctx.logger.info("看视频：_handle 跳过发送（缓存命中，%s）", ref.key)
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.error("看视频：_handle 异常 %s %s", ref.key, exc)
+        finally:
+            if ack_task is not None and not ack_task.done():
+                ack_task.cancel()
+
+    async def _ack_later(self, stream_id: str, cfg: SeeConfig) -> None:
+        """延迟一会儿再发「在看」，快的视频就不刷屏了。
+
+        Args:
+            stream_id: 会话。
+            cfg: 配置。
+        """
+        delay = max(0, int(cfg.detect.ack_delay_ms)) / 1000.0
+        if delay > 0:
+            await asyncio.sleep(delay)
+        await self._speak(stream_id, "等我看一下…")
+
+    @staticmethod
+    def _text_of(message: dict) -> str:
+        """取消息纯文本。
+
+        Args:
+            message: 消息字典。
+
+        Returns:
+            str: 纯文本。
+        """
+        text = str(message.get("processed_plain_text") or "")
+        if text:
+            return text
+        parts: list[str] = []
+        for seg in message.get("raw_message") or []:
+            if isinstance(seg, dict) and seg.get("type") == "text":
+                data = seg.get("data")
+                if isinstance(data, str) and data:
+                    parts.append(data)
+        return " ".join(parts)
+
+    @staticmethod
+    def _has_at_segment(message: dict) -> bool:
+        """消息里有没有任何 at 段（不管指向谁）。
+
+        用来兜底：`is_bot_self` 匹配不上时（平台配置缺失、bot id 不一致），
+        至少知道「这条消息 @ 了某人」——那就按「可能是在叫我」处理。
+        宁可多看一个视频，也别整条消息被漏掉。
+
+        Args:
+            message: 消息字典。
+
+        Returns:
+            bool: 有 at 段返回 True。
+        """
+        raw = message.get("raw_message") or {}
+        comps: list[Any] = []
+        if isinstance(raw, dict):
+            comps = list(raw.get("components") or [])
+        elif isinstance(raw, list):
+            comps = list(raw)
+        for comp in comps:
+            if isinstance(comp, dict):
+                ctype = str(comp.get("type") or comp.get("component_type") or "").lower()
+                if "at" in ctype:
+                    return True
+            elif "at" in type(comp).__name__.lower():
+                return True
+        return False
+
+    def _addressed(self, text: str, message: dict, is_group: bool, cfg: SeeConfig) -> bool:
+        """判断该不该看。
+
+        Args:
+            text: 纯文本。
+            message: 消息字典。
+            is_group: 是不是群聊。
+            cfg: 配置。
+
+        Returns:
+            bool: 该看返回 True。
+        """
+        mode = str(cfg.detect.trigger_mode)
+        if mode == "always":
+            return True
+        if not is_group:
+            return True
+
+        # ⚠️ **用宿主的 is_bot_self 判断，别自己比对 self_id**（2026-12-02 修）。
+        #
+        # 现场：群里明明 @ 了鲸鲸，日志却是 `at=[]`——
+        # 钩子拿到的 message 是**序列化后的 dict**，
+        # `raw_message` 里没有顶层的 at 段，@ 藏在 components 里。
+        #
+        # 宿主 `chat/utils/utils.py:141` 用的是：
+        #   isinstance(component, AtComponent) and is_bot_self(platform, target_user_id)
+        # 它知道每个平台自己的 bot id 配置，比我们猜 self_id 可靠得多。
+        at_targets: list[str] = []
+        platform = str(message.get("platform") or "")
+        raw = message.get("raw_message") or {}
+
+        # raw_message 可能是 dict（含 components）或 list（直接是段列表）
+        components: list[Any] = []
+        if isinstance(raw, dict):
+            components = list(raw.get("components") or [])
+        elif isinstance(raw, list):
+            components = list(raw)
+
+        for comp in components:
+            if isinstance(comp, dict):
+                ctype = str(comp.get("type") or comp.get("component_type") or "")
+                if "at" not in ctype.lower():
+                    continue
+                data = comp.get("data") if isinstance(comp.get("data"), dict) else comp
+                target = str(
+                    data.get("target_user_id")
+                    or data.get("qq")
+                    or data.get("user_id")
+                    or comp.get("target_user_id")
+                    or ""
+                )
+            else:
+                ctype = type(comp).__name__
+                if "at" not in ctype.lower():
+                    continue
+                target = str(getattr(comp, "target_user_id", "") or "")
+            if target:
+                at_targets.append(target)
+
+        self.ctx.logger.debug(
+            "看视频：群聊判定 platform=%s at=%s components=%d is_group=%s",
+            platform, at_targets, len(components), is_group,
+        )
+        if not at_targets:
+            return False
+
+        # 有 at 段 → 用宿主的 is_bot_self 判断是不是 @ 的自己
+        try:
+            from src.chat.utils.utils import is_bot_self as _is_bot_self
+        except Exception:  # noqa: BLE001
+            _is_bot_self = None
+
+        if _is_bot_self is not None and platform:
+            for target in at_targets:
+                try:
+                    if _is_bot_self(platform, target):
+                        return True
+                except Exception:  # noqa: BLE001
+                    continue
+            return False
+
+        # 拿不到宿主函数时退回宽松判断：@ 了谁就算（宁可多看一个）
+        return True
+
+    # ---------------- Planner 注入：别接纯链接消息 ----------------
+
+    @HookHandler(
+        "maisaka.planner.before_request",
+        name="see_suppress_bare_link",
+        description="纯链接消息由插件自己回复，让 Planner 别再接一遍",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.LATE,
+        error_policy=ErrorPolicy.SKIP,
+        timeout_ms=1000,
+    )
+    async def inject_planner_note(self, **kwargs: Any) -> dict[str, Any]:
+        """检测到本轮是「只发了个视频链接」时，告诉 Planner 不用回。
+
+        ⚠️ 2026-12-02 现场：主人发链接，她先回了一句「标题都冲我来了」，
+        然后插件才发出完整分析——**两条消息**，第一条是多余的。
+        用户要的是「只看分析」，不是「先敷衍一句再分析」。
+
+        做法：不改消息、不拦消息（那样插件自己也收不到链接），
+        只在 Planner 的上下文里加一条系统说明，让它别把链接当话题接。
+
+        Args:
+            **kwargs: items / session_id 等。
+
+        Returns:
+            dict[str, Any]: 带 modified_kwargs 时用 {**kwargs, ...} 整体带回。
+        """
+        try:
+            cfg = self._cfg()
+            if not bool(getattr(cfg.detect, "suppress_bare_link_reply", True)):
+                return {"action": "continue"}
+
+            items = kwargs.get("items")
+            if not isinstance(items, list):
+                items = kwargs.get("messages")
+            if not isinstance(items, list):
+                return {"action": "continue"}
+
+            # 从最近的用户消息里找：是不是只有链接、没有别的话
+            bare = False
+            for item in reversed(items[-6:]):
+                text = _item_text(item)
+                if not text or not LD.find_video(text):
+                    continue
+                # 去掉链接、注入信息、小程序卡片标题后，还剩多少才是「他真说的话」。
+                #
+                # ⚠️ 小程序卡片的格式是：
+                #   【小程序】哔哩哔哩：【视频标题】 链接: https://b23.tv/xxx
+                # 那个【视频标题】是**卡片的标题**，不是用户打的字。
+                # 2026-12-02 实测：不剥掉它会被判成「用户说了话」，抑制就失效了。
+                rest = LD.strip_links(text)
+                for marker in LD.ANNOTATED_MARKERS:
+                    if marker in rest:
+                        rest = rest.split(marker)[0]
+                rest = rest.replace("【小程序】", "").strip()
+                # 剥掉卡片标题。⚠️ 方括号可能**不配对地嵌套**：
+                #   【【AI娘在大学】1~4集合篇-哔哩哔哩】 https://b23.tv/xxx
+                # 正则 `【[^】]*】` 只吃掉「【【AI娘在大学】」，
+                # 留下「1~4集合篇-哔哩哔哩】」被判成用户说的话，抑制就失效了。
+                # 改用「从第一个【删到最后一个】」——一次吃掉整块，不管嵌套。
+                while "【" in rest and "】" in rest:
+                    left = rest.find("【")
+                    right = rest.rfind("】")
+                    if right < left:
+                        break
+                    rest = rest[:left] + rest[right + 1:]
+                # 再剥掉「链接:」「分享」这类卡片固定文字
+                residue = rest
+                for noise in ("哔哩哔哩", "链接:", "链接：", "分享", "http"):
+                    residue = residue.replace(noise, "")
+                residue = residue.strip(" :：·.,，。[]【】")
+                bare = len(residue) < 6
+                break
+
+            if not bare:
+                return {"action": "continue"}
+
+            text = (
+                PLANNER_HEADER + "\n"
+                "- 他这条消息**只有视频链接**，没有别的话，是在等我看完给评价。\n"
+                "- 视频内容我已经在后台用真正的识读流程处理了，**结果会由我自己发出去**。\n"
+                "- 所以这一轮**不要回复这条链接**：别接标题、别接 UP 主、别猜内容。\n"
+                "- 如果他没有别的话要说，就 wait（不说话），等我的分析发出来再说。\n"
+                "- ⚠️ **不要调 parse_bilibili_video / watch_video**——那些是别的插件，只拿标题和简介，"
+                "拿不到内容。视频我已经在后台用真正的识读流程处理了。\n"
+                "- ⚠️ 消息里的「[B站视频信息]」「[视频简介]」**只是标题和简介，不是视频内容**。"
+                "别说「看完了」「看完了看完了」——你还没看，正在看。"
+            )
+            cleaned = [
+                item for item in items
+                if not (isinstance(item, dict) and PLANNER_HEADER in _item_text(item))
+            ]
+            cleaned.append(_make_system_item(text))
+            self.ctx.logger.debug("看视频：已注入 Planner「别接裸链接」说明")
+            return {"action": "continue", "modified_kwargs": {**kwargs, "items": cleaned}}
+        except Exception as exc:  # noqa: BLE001
+            if "SHUTTING_DOWN" not in str(exc):
+                self.ctx.logger.warning("看视频：Planner 注入失败（本轮跳过）%s", exc)
+            return {"action": "continue"}
+    # ---------------- 工具 ----------------
+
+    @Tool(
+        "watch_video_link",
+        description=(
+            "真正看一遍视频的画面，然后用自己的话说出视频里发生了什么。"
+            "和 parse_bilibili_video 的区别：那个只拿标题/简介/官方AI总结，"
+            "很多视频没有AI总结，那个就只会返回空；这个会真的抽帧看画面。"
+            "所以：想聊视频内容、想知道「画面里是什么」「讲了什么」时用这个；"
+            "只想快速确认视频标题和UP主时用那个。"
+            "耗时几十秒到几分钟。想了解视频内容时优先用这个，别用 parse_bilibili_video。"
+        ),
+        parameters=[
+            ToolParameterInfo(
+                name="url",
+                param_type=ToolParamType.STRING,
+                description="B站视频链接、BV号或av号",
+                required=True,
+            ),
+            ToolParameterInfo(
+                name="question",
+                param_type=ToolParamType.STRING,
+                description="对方具体想知道什么，比如「结论是什么」「讲了几个点」",
+                required=False,
+            ),
+        ],
+    )
+    async def tool_watch_video_link(self, **kwargs: Any) -> dict[str, Any]:
+        """给模型用的工具入口。
+
+        Args:
+            **kwargs: url / question。
+
+        Returns:
+            dict[str, Any]: 结论。
+        """
+        url = str(kwargs.get("url") or "")
+        question = str(kwargs.get("question") or "")
+        ref = LD.find_video(url)
+        if ref is None:
+            return {
+                "ok": False,
+                "message": "这不是一个能认出来的B站视频链接。",
+            }
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "")
+
+        # ⚠️ 2026-12-02 加（第十六轮审查 O2）：工具路径也要走冷却。
+        # 钩子路径有 30 秒冷却，但工具和 /see 命令原来绕过了——
+        # 模型可能连环调 watch_video_link，一天额度瞬间烧完。
+        # 手动 /see 仍然放行（明确意图），只约束模型自主调用。
+        store = self._store
+        if store is not None:
+            cfg = self._cfg()
+            left = store.cooldown_left(float(cfg.detect.cooldown_seconds))
+            if left > 0:
+                return {
+                    "ok": False,
+                    "message": f"刚看过一个，还要等 {int(left)} 秒才能再看。",
+                    "note": "别连着调，先跟对方聊刚才那个。",
+                }
+
+        try:
+            answer, fresh = await self.watch(ref, stream_id, ask=question)
+            if not fresh:
+                answer = f"（这个之前看过了）{answer}"
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.warning("watch_video_link 失败：%s", exc)
+            return {
+                "ok": False,
+                "message": f"看视频失败：{exc}",
+            }
+
+        # ⚠️ watch() 在失败时也会返回一句人话（「这个视频我打不开…」），
+        # 那是**发出去的回复**，不是工具结果。工具结果要带明确标记，
+        # 否则模型读到一句「没看成」，会以为工具失败了、不再往下追。
+        failed = answer.strip() in _FAILURE_TEXTS
+        return {
+            "ok": not failed,
+            "message": answer,
+            "note": (
+                "这是你看完后自己说的话，已经发出去了。"
+                if not failed
+                else "没看成。可以换个链接再试，或者直接告诉对方没看成。"
+            ),
+        }
+
+    # ---------------- 命令 ----------------
+
+    @Command(
+        "see",
+        description="看一个B站视频",
+        pattern=r"^/see(?![_ ]+(?:login|logout|status|help)\b)[_ ]+(?P<url>\S+)(?:\s+(?P<question>.+))?$",
+        intercept_message_level=1,
+    )
+    async def handle_see(self, **kwargs: Any) -> None:
+        """手动命令：/see <链接> [问题]。
+
+        Args:
+            **kwargs: url / question / stream_id。
+        """
+        url = str(kwargs.get("url") or "")
+        question = str(kwargs.get("question") or "")
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "")
+        if not stream_id:
+            return
+        ref = LD.find_video(url)
+        if ref is None:
+            await self._notice(stream_id, "这个链接我认不出来…发个B站的？")
+            return
+        await self._speak(stream_id, "等我看一下…")
+        answer, _fresh = await self.watch(ref, stream_id, ask=question)
+        # /see 是用户明确要求，缓存命中也要回给他看
+        await self._speak(stream_id, answer)
+
+    @Command(
+        "see_help",
+        description="看视频插件用法",
+        pattern=r"^/see([_ ]+help)?$",
+        intercept_message_level=1,
+    )
+    async def handle_help(self, **kwargs: Any) -> None:
+        """用法说明。
+
+        Args:
+            **kwargs: stream_id。
+        """
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "")
+        if not stream_id:
+            return
+        await self._notice(stream_id, "\n".join([
+            "/see <B站链接>  看这个视频",
+            "/see_login      扫码登录B站（取字幕要用）",
+            "/see_logout     退出登录",
+            "/see_status     今天看了几个、花了多少",
+            "",
+            "命令带不带下划线都行：/see login 和 /see_login 一样。",
+        ]))
+
+    @Command(
+        "see_login",
+        description="扫码登录B站（取字幕要用）",
+        pattern=r"^/see[_ ]+login$",
+        intercept_message_level=1,
+    )
+    async def handle_login(self, **kwargs: Any) -> None:
+        """扫码登录。
+
+        流程：申请二维码 → 发图 → 轮询 → 存盘。
+
+        ⚠️ 轮询在后台跑，命令本身立刻返回，
+        否则钩子/命令链会被 180 秒的等待拖死。
+
+        Args:
+            **kwargs: stream_id。
+        """
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "")
+        if not stream_id:
+            return
+        await self._notice(stream_id, "正在申请登录二维码…")
+        try:
+            url, key = await LG.begin_login()
+        except LG.LoginError as exc:
+            await self._notice(stream_id, f"申请二维码失败：{exc}")
+            return
+
+        png = LG.make_qr_png(url)
+        if not png:
+            # ⚠️ 只有「画不出来」才是 qrcode 的问题。
+            # 2026-12-02 现场：明明报的是 E_CAPABILITY_DENIED（manifest 没声明 send.image），
+            # 却提示「qrcode 没装」，把人往错方向引。三种原因要分开说。
+            await self._notice(stream_id, f"画不出二维码（qrcode 库不可用），用这个链接登录：{url}")
+        else:
+            try:
+                import base64
+
+                encoded = base64.b64encode(png).decode("ascii")
+                await self.ctx.send.image(encoded, stream_id)
+            except Exception as exc:  # noqa: BLE001
+                text = str(exc)
+                if "CAPABILITY" in text or "未获授权" in text:
+                    self.ctx.logger.error("发送图片能力未授权：%s", exc)
+                    await self._notice(
+                        stream_id,
+                        "发不出图片：插件没声明 send.image 能力。"
+                        f"先用链接登录：{url}",
+                    )
+                else:
+                    self.ctx.logger.warning("发二维码图片失败：%s", exc)
+                    await self._notice(stream_id, f"二维码发不出去，用这个链接登录：{url}")
+
+        await self._notice(stream_id, "用B站手机客户端扫码，180 秒内有效。扫完我告诉你结果。")
+
+        async def _poll() -> None:
+            """后台轮询。"""
+
+            def _progress(state: str) -> None:
+                """状态回调（只写日志，不刷屏）。"""
+                self.ctx.logger.info("B站扫码：%s", state)
+
+            try:
+                cred = await LG.poll_login(key, on_progress=_progress)
+            except LG.LoginError as exc:
+                await self._notice(stream_id, f"登录没成：{exc}")
+                return
+
+            store = getattr(self, "_cred_store", None)
+            if store is not None and store.save(cred):
+                await self._notice(stream_id, f"登录成功（UID {cred.dedeuserid}）。现在能取 CC 字幕了。")
+            else:
+                await self._notice(stream_id, "扫码成功了，但凭据存盘失败，重启后会丢。")
+
+        self._spawn(_poll())
+
+    @Command(
+        "see_logout",
+        description="退出B站登录",
+        pattern=r"^/see[_ ]+logout$",
+        intercept_message_level=1,
+    )
+    async def handle_logout(self, **kwargs: Any) -> None:
+        """清除凭据。
+
+        Args:
+            **kwargs: stream_id。
+        """
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "")
+        store = getattr(self, "_cred_store", None)
+        if store is not None:
+            store.clear()
+        if stream_id:
+            await self._notice(stream_id, "已退出B站登录，字幕取不到了，只能靠转写或画面。")
+
+    @Command(
+        "see_status",
+        description="看视频插件的状态",
+        pattern=r"^/see[_ ]+status$",
+        intercept_message_level=1,
+    )
+    async def handle_status(self, **kwargs: Any) -> None:
+        """查状态。
+
+        Args:
+            **kwargs: stream_id。
+        """
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "")
+        store = self._store
+        if store is None or not stream_id:
+            return
+        snap = store.snapshot()
+        cfg = self._cfg()
+        depth = depth_of(cfg.frames.read_depth)
+        lines = [
+            f"今天看了 {snap['videos']} 个，约 {snap['tokens']} token",
+            f"缓存 {snap['cache_entries']} 条，ffmpeg {'有' if self._ffmpeg else '没有'}",
+            f"看多细：{depth.label}（"
+            + ("一次看完" if depth.chunk_seconds == 0 else f"超过 {depth.chunk_seconds // 60} 分钟就逐段看")
+            + "）",
+            f"没字幕时：{cfg.asr.mode}（fallback = 有字幕用字幕，没字幕才转写）",
+        ]
+        await self._notice(stream_id, "\n".join(lines))
+
+
+def create_plugin() -> SeePlugin:
+    """插件工厂。
+
+    Returns:
+        SeePlugin: 实例。
+    """
+    return SeePlugin()
