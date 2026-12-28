@@ -31,6 +31,7 @@ stamp_timestamps = true
 
 [answer]
 style = "brief"   # brief 三句话 | detailed 分点 | deep 细讲
+persona_voice = true   # 看完后那段话按人设卡口吻讲（配置页「怎么说」里可关）
 # --- 页面不显示 ---
 include_timestamps = false
 max_chars = 300
@@ -72,6 +73,8 @@ max_concurrent = 1
 #   1. 在会话里发 /see_login 扫码（推荐，凭据存 data/plugins/local.whale.see/credential.json）
 #   2. 手动把浏览器 Cookie 填在下面
 sessdata = ""
+# 抖音 Cookie（选填）：留空也能看抖音分享链接；填了才额外取官方 AI 总结/章节要点
+douyin_cookie = ""
 # --- 页面不显示 ---
 bili_jct = ""
 buvid3 = ""

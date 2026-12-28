@@ -65,6 +65,36 @@ _STYLE_RULES = (
 )
 
 
+def persona_system_text(persona: dict[str, Any] | None) -> str:
+    """把宿主当前人设卡拼成系统提示；拿不到或为空返回空串（回退默认口吻）。
+
+    Args:
+        persona: ``personality.get_current`` 的结果（name / personality / behavior_style / reply_style）。
+
+    Returns:
+        str: 系统提示文本；空串 = 不注入。
+    """
+    if not isinstance(persona, dict):
+        return ""
+    blocks: list[str] = []
+    for key, title in (
+        ("personality", "人格与身份"),
+        ("behavior_style", "行为风格"),
+        ("reply_style", "表达风格"),
+    ):
+        val = str(persona.get(key) or "").strip()
+        if val:
+            blocks.append(f"【{title}】\n{val}")
+    if not blocks:
+        return ""
+    name = str(persona.get("name") or "").strip() or "她"
+    return "\n".join([
+        f"你是{name}，下面是你自己的人设。"
+        "看完视频后那段话要用你的口吻讲给对方听，措辞和语气都要符合这个人设：",
+        *blocks,
+    ])
+
+
 class VisionError(Exception):
     """视觉调用失败。"""
 
@@ -120,19 +150,22 @@ def fmt_ts(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def _header(title: str, owner: str, duration: float) -> str:
+def _header(title: str, owner: str, duration: float, media_type: str = "video") -> str:
     """开头的元信息行。
 
     ⚠️ 不能写 `owner or 0`——owner 为空串时会输出「UP 主 0」。
 
     Args:
         title: 标题。
-        owner: UP 主。
+        owner: UP 主 / 作者。
         duration: 秒。
+        media_type: video / note（抖音图文没有时长）。
 
     Returns:
         str: 一行。
     """
+    if media_type == "note":
+        return f"你在看一条图文作品（图片合集）：《{title}》，作者 {owner or '未知'}。"
     return f"你在看一个视频：《{title}》，UP 主 {owner or '未知'}，时长 {fmt_ts(duration)}。"
 
 
@@ -141,13 +174,18 @@ def _transcript_block(text: str, source: str, truncated: bool) -> list[str]:
 
     Args:
         text: 带时间锚的文本。
-        source: subtitle / asr / none。
+        source: subtitle / asr / ai_summary / none。
         truncated: 是否只覆盖了一部分。
 
     Returns:
         list[str]: 若干行。
     """
-    source_desc = "视频的 CC 字幕" if source == "subtitle" else "视频的语音转写"
+    if source == "subtitle":
+        source_desc = "视频的 CC 字幕"
+    elif source == "ai_summary":
+        source_desc = "视频的官方 AI 总结与章节要点（不是逐字稿，是平台提炼的内容要点）"
+    else:
+        source_desc = "视频的语音转写"
     parts = [
         f"下面是这段的{source_desc}，每行开头是它出现的时间，这是理解内容的主要依据：",
         "<<<",
@@ -199,6 +237,8 @@ def build_prompt(
     style: str = "brief",
     include_timestamps: bool = False,
     max_chars: int = 300,
+    persona_voice: bool = False,
+    media_type: str = "video",
 ) -> str:
     """一次看完的指导语（短视频 / quick 档）。
 
@@ -215,15 +255,23 @@ def build_prompt(
         style: brief / detailed / deep。
         include_timestamps: 是否带时间戳。
         max_chars: 字数上限。
+        persona_voice: 是否按人设卡口吻说（系统提示由调用方传给 describe）。
+        media_type: video / note（抖音图文）。
 
     Returns:
         str: 指导语。
     """
-    parts: list[str] = [
-        _header(title, owner, duration),
-        f"我给了你 {frame_count} 张画面截图（可能是拼图），每张左上角烧了序号和时间戳。",
-        "如果是 4×4 拼图，按从左到右、从上到下的顺序读，格子之间是连续的时间推进。",
-    ]
+    if media_type == "note":
+        parts: list[str] = [
+            _header(title, owner, duration, media_type=media_type),
+            f"我给了你 {frame_count} 张这条图文作品里的图片（不是视频截图），按顺序看。",
+        ]
+    else:
+        parts = [
+            _header(title, owner, duration),
+            f"我给了你 {frame_count} 张画面截图（可能是拼图），每张左上角烧了序号和时间戳。",
+            "如果是 4×4 拼图，按从左到右、从上到下的顺序读，格子之间是连续的时间推进。",
+        ]
 
     if transcript.strip():
         parts.extend(_transcript_block(transcript, transcript_source, transcript_truncated))
@@ -235,6 +283,12 @@ def build_prompt(
     parts.extend(_comments_block(comments or []))
     parts.extend(_style_rules(style, include_timestamps, max_chars, multi_segment=False))
     parts.extend(_STYLE_RULES)
+    if persona_voice:
+        parts.append(
+            "⚠️ **用你自己的口吻说**：系统提示里给了你人设——按那个人设的说话方式、"
+            "称呼和语气习惯来讲这个视频，像平时聊天一样。不要提「人设」「设定」这些词，"
+            "也不要复述人设内容。"
+        )
     parts.append(
         "长视频的拼图里，不同格子画面差异很大是正常的（换场景、换镜头），"
         "别把不同场景当成同一件事；先看整体走向，再挑一两个具体的说。"
@@ -258,6 +312,7 @@ def build_chunk_prompt(
     frame_count: int,
     transcript_truncated: bool = False,
     notes_chars: int = 400,
+    media_type: str = "video",
 ) -> str:
     """逐段看：给某一段写「观看笔记」的指导语。
 
@@ -283,7 +338,7 @@ def build_chunk_prompt(
         str: 指导语。
     """
     parts: list[str] = [
-        _header(title, owner, duration),
+        _header(title, owner, duration, media_type=media_type),
         f"现在看的是第 {index}/{total} 段，覆盖 {fmt_ts(start)} 到 {fmt_ts(end)}。",
         f"这一段有 {frame_count} 张画面截图（可能是拼图），每张左上角烧了序号和它**在全片里**的时间戳。",
         "如果是 4×4 拼图，按从左到右、从上到下的顺序读，格子之间是连续的时间推进。",
@@ -374,6 +429,7 @@ def build_summary_prompt(
     max_chars: int = 300,
     ask: str = "",
     unread: Sequence[tuple[float, float]] | None = None,
+    persona_voice: bool = False,
 ) -> str:
     """逐段看：汇总全部笔记的指导语。
 
@@ -387,6 +443,7 @@ def build_summary_prompt(
         include_timestamps: 是否带时间戳。
         max_chars: 字数上限。
         ask: 用户的具体问题。
+        persona_voice: 是否按人设卡口吻说（系统提示由调用方传给 describe）。
         unread: 没看到的区间 ``(起始秒, 结束秒)``。
 
     Returns:
@@ -406,6 +463,13 @@ def build_summary_prompt(
     parts.extend(_style_rules(style, include_timestamps, max_chars, multi_segment=True))
     parts.append("")
     parts.append("写的时候遵守：\n- " + "\n- ".join(_STYLE_RULES))
+    if persona_voice:
+        parts.append(
+            "⚠️ **用你自己的口吻说**：系统提示里给了你人设——按那个人设的说话方式、"
+            "称呼和语气习惯来讲这个视频，像平时聊天一样。不要提「人设」「设定」这些词，"
+            "也不要复述人设内容。"
+        )
+
     parts.append("长视频的拼图里，不同格子画面差异很大是正常的（换场景、换镜头），别把不同场景当成同一件事。")
     parts.append("如果内容明显是纯音乐、无解说，就直接说这是一段什么样的音乐/画面，不要硬编内容。")
     if ask:
@@ -475,6 +539,7 @@ async def describe(
     max_output_tokens: int = 2048,
     temperature: float = 0.2,
     tokens_per_image: int = TOKENS_PER_FRAME,
+    system: str = "",
 ) -> VisionResult:
     """调一次模型，把帧（可为空）和提示词一起发。
 
@@ -492,6 +557,7 @@ async def describe(
         max_output_tokens: 输出上限。
         temperature: 温度。
         tokens_per_image: 没有 usage 时每张图按多少 token 估。
+        system: 可选的系统提示（如人设口吻），空串不注入。
 
     Returns:
         VisionResult: 结果。
@@ -508,22 +574,33 @@ async def describe(
     content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
     for encoded in images:
         content.append({"type": "image", "image_format": "jpeg", "image_base64": encoded})
-    messages = [{"role": "user", "content": content}]
+    messages: list[dict[str, Any]] = []
+    if system.strip():
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": content})
 
     kwargs: dict[str, Any] = {
         "prompt": messages,
         "temperature": temperature,
         "max_tokens": max_output_tokens,
     }
+    # 2026-12-13：VLM 调用的超时（毫秒）。
+    # 原来没传，用的是能力默认 30 秒；「5018 字人设 + 一张拼图」的请求
+    # 实测 30 秒不够（23:31 那次就是超时，整条解析失败，她只发了一句「没看成」）。
+    vlm_timeout_ms = 90000
     if task_name:
         kwargs["task_name"] = task_name
     if model_name:
         kwargs["model_name"] = model_name
 
-    async def _call() -> VisionResult:
+    async def _call_once() -> VisionResult:
         """发一次请求并解析。"""
         try:
-            raw = await ctx.call_capability("llm.generate", **kwargs)
+            # ⚠️ timeout_ms 是 call_capability 的独立参数，不能塞进 kwargs
+            # （塞进去宿主会当成未知能力参数，报「RPC timeout_ms 无效」）。
+            raw = await ctx.call_capability(
+                "llm.generate", timeout_ms=vlm_timeout_ms, **kwargs
+            )
         except Exception as exc:  # noqa: BLE001
             raise VisionError(f"llm.generate 调用失败：{exc}") from exc
         text, usage, model = _extract(raw)
@@ -536,7 +613,7 @@ async def describe(
             usage["_reasoning_len"] = len(reasoning)
         tokens = int(usage.get("total_tokens") or 0)
         if not tokens:
-            tokens = _estimate_tokens(len(images), text, tokens_per_image)
+            tokens = _estimate_tokens(len(images), text + system, tokens_per_image)
         return VisionResult(
             text=_clean(text),
             frames=len(images),
@@ -544,6 +621,20 @@ async def describe(
             model=model,
             usage=usage,
         )
+
+    async def _call() -> VisionResult:
+        """发一次请求；**超时再试一次**。
+
+        2026-12-13：原来只有「空文本」才重试（加大 max_tokens、换备用模型），
+        超时直接抛错——一次超时就整条解析失败。23:31 那次就是这样：
+        取帧、拼图、人设全对，最后一步 30 秒超时，她只发了一句「没看成」。
+        """
+        try:
+            return await _call_once()
+        except VisionError as exc:
+            if "E_TIMEOUT" not in str(exc) and "超时" not in str(exc):
+                raise
+            return await _call_once()
 
     result = await _call()
     if result.text.strip():

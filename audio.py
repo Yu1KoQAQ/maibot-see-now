@@ -113,12 +113,18 @@ def _normalize(text: str) -> str:
     return out.strip()
 
 
-def from_subtitle(lines: list[tuple[float, str]], duration: float = 0.0) -> Transcript:
+def from_subtitle(
+    lines: list[tuple[float, str]],
+    duration: float = 0.0,
+    *,
+    source: str = "subtitle",
+) -> Transcript:
     """把字幕逐句列表包成 Transcript。
 
     Args:
         lines: （起始秒, 文本）列表。
         duration: 视频时长。
+        source: 文字来源标记：subtitle / ai_summary（抖音官方总结）。
 
     Returns:
         Transcript: 结果。
@@ -134,7 +140,7 @@ def from_subtitle(lines: list[tuple[float, str]], duration: float = 0.0) -> Tran
     return Transcript(
         text=joined,
         lines=list(lines),
-        source="subtitle",
+        source=source,
         has_speech=True,
         duration=duration,
         truncated=truncated,
@@ -341,6 +347,9 @@ async def understand(
     asr_timeout: float = 300.0,
     max_audio_seconds: int = 600,
     detect_silence_flag: bool = True,
+    referer: str = "https://www.bilibili.com/",
+    ua: str = "",
+    subtitle_source: str = "subtitle",
     logger: Any = None,
 ) -> Transcript:
     """一步到位：字幕 → ASR → 声音结构，逐级降级。
@@ -362,6 +371,9 @@ async def understand(
         asr_timeout: ASR 超时秒数。
         max_audio_seconds: 最多转写多少秒。
         detect_silence_flag: 是否做静音检测。
+        referer: 下载音频时带的 Referer。
+        ua: 下载音频时带的 User-Agent。
+        subtitle_source: subtitle_lines 的来源标记（subtitle / ai_summary）。
         logger: 可选日志器。
 
     Returns:
@@ -375,11 +387,11 @@ async def understand(
     # 字幕是逐句原文，比任何识别都准，而且零成本零等待。
     # 只有 fallback 模式下没字幕、或者显式 always，才走 ASR。
     if subtitle_lines and mode != "always":
-        return from_subtitle(subtitle_lines, duration)
+        return from_subtitle(subtitle_lines, duration, source=subtitle_source)
 
     if mode == "off" or not audio_url:
         if subtitle_lines:
-            return from_subtitle(subtitle_lines, duration)
+            return from_subtitle(subtitle_lines, duration, source=subtitle_source)
         note = "没有字幕，转写已关闭" if mode == "off" else "没有字幕，也没有可用的音频流"
         return Transcript(source="none", duration=duration, note=note)
 
@@ -390,6 +402,8 @@ async def understand(
             audio_url,
             wav,
             max_seconds=max_audio_seconds,
+            referer=referer,
+            ua=ua,
             timeout=min(180.0, asr_timeout),
         )
         if ok:
@@ -407,6 +421,9 @@ async def understand(
                     result.truncated = True
                     result.note = f"（只转写了前 {max_audio_seconds // 60} 分钟）"
                 return result
+            # always 模式下已有字幕但转写失败：不能用「转写失败的空结果」覆盖掉字幕
+            if subtitle_lines:
+                return from_subtitle(subtitle_lines, duration, source=subtitle_source)
             if detect_silence_flag:
                 has_speech, ratio = await detect_silence_async(ffmpeg, wav)
                 result.has_speech = has_speech
@@ -415,7 +432,7 @@ async def understand(
             return result
 
     if subtitle_lines:
-        return from_subtitle(subtitle_lines, duration)
+        return from_subtitle(subtitle_lines, duration, source=subtitle_source)
     return Transcript(source="none", duration=duration, note="没有字幕，也没有可用的音频流")
 
 

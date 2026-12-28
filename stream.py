@@ -36,6 +36,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 #: 浏览器 UA，B站 CDN 会校验
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -156,7 +158,7 @@ def find_ffmpeg(configured: str = "", logger: Any = None) -> str:
     return ""
 
 
-def _header_args(referer: str, url: str = "") -> list[str]:
+def _header_args(referer: str, url: str = "", ua: str = "") -> list[str]:
     """构造 ffmpeg 的 -headers 参数。
 
     ffmpeg 的 header 字符串里换行必须写成字面的 `\r\n`，
@@ -164,13 +166,16 @@ def _header_args(referer: str, url: str = "") -> list[str]:
 
     Args:
         referer: Referer 值。
+        url: 输入地址（本地文件不加 header）。
+        ua: User-Agent；空串用默认桌面浏览器 UA（抖音要传 iPhone UA）。
 
     Returns:
         list[str]: 形如 `["-headers", "Referer: ...\r\nUser-Agent: ...\r\n"]`。
     """
     if url and not url.lower().startswith(("http://", "https://")):
         return []
-    header = f"Referer: {referer}\r\nUser-Agent: {_UA}\r\n"
+    user_agent = (ua or "").strip() or _UA
+    header = f"Referer: {referer}\r\nUser-Agent: {user_agent}\r\n"
     return ["-headers", header]
 
 
@@ -221,7 +226,18 @@ async def _run(args: list[str], timeout: float) -> tuple[int, bytes, bytes]:
             proc.kill()
         except Exception:  # noqa: BLE001
             pass
+        try:
+            await proc.wait()
+        except Exception:  # noqa: BLE001
+            pass
         raise StreamError("timeout", f"{timeout}s") from exc
+    except asyncio.CancelledError:
+        # 任务被取消（插件卸载 / watch 取消）时同样要杀掉子进程，否则 ffmpeg 会一直挂着
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
 
     return proc.returncode or 0, out or b"", err or b""
 
@@ -231,6 +247,7 @@ async def probe_meta(
     url: str,
     *,
     referer: str = "https://www.bilibili.com/",
+    ua: str = "",
     timeout: float = 20.0,
 ) -> MediaMeta:
     """用 ffprobe 读远程流的元信息（不下载）。
@@ -239,6 +256,7 @@ async def probe_meta(
         ffmpeg: ffmpeg 路径，同目录下找 ffprobe。
         url: 视频直链。
         referer: Referer。
+        ua: User-Agent，空串用默认。
         timeout: 超时秒数。
 
     Returns:
@@ -253,7 +271,7 @@ async def probe_meta(
         "-nostdin",
         "-hide_banner",
         "-hwaccel", "auto",
-        *_header_args(referer, url),
+        *_header_args(referer, url, ua),
         *_net_args(url),
         "-i", url,
         "-t", "0.1",
@@ -310,6 +328,7 @@ async def scan_frames(
     max_seconds: int = 600,
     max_output_mb: int = 60,
     referer: str = "https://www.bilibili.com/",
+    ua: str = "",
     timeout: float = 300.0,
 ) -> list[Path]:
     """全片扫一遍，按 fps 抽缩略图（只写小图，不落视频）。
@@ -324,6 +343,7 @@ async def scan_frames(
         max_seconds: 最多扫多少秒。
         max_output_mb: 输出总量上限（异常保护阀）。
         referer: Referer。
+        ua: User-Agent，空串用默认。
         timeout: 超时秒数。
 
     Returns:
@@ -340,7 +360,7 @@ async def scan_frames(
         "-nostdin", "-y",
         "-loglevel", "error",
         "-hwaccel", "auto",
-        *_header_args(referer, url),
+        *_header_args(referer, url, ua),
         *_net_args(url),
         "-i", url,
         "-t", str(int(max_seconds)),
@@ -368,6 +388,7 @@ async def extract_frame(
     edge_px: int = 512,
     quality: int = 3,
     referer: str = "https://www.bilibili.com/",
+    ua: str = "",
     timeout: float = 30.0,
 ) -> bool:
     """取某一秒的高清帧（input seeking）。
@@ -383,6 +404,7 @@ async def extract_frame(
         edge_px: 长边像素。
         quality: JPEG 质量。
         referer: Referer。
+        ua: User-Agent，空串用默认。
         timeout: 超时秒数。
 
     Returns:
@@ -393,7 +415,7 @@ async def extract_frame(
         ffmpeg,
         "-nostdin", "-y",
         "-loglevel", "error",
-        *_header_args(referer, url),
+        *_header_args(referer, url, ua),
         *_net_args(url),
         "-ss", f"{max(0.0, timestamp):.3f}",
         "-i", url,
@@ -420,6 +442,7 @@ async def extract_many(
     quality: int = 5,
     concurrency: int = 6,
     referer: str = "https://www.bilibili.com/",
+    ua: str = "",
     timeout: float = 40.0,
     logger: Any = None,
 ) -> list[Path]:
@@ -460,6 +483,7 @@ async def extract_many(
         quality: JPEG 质量。
         concurrency: 并发数。
         referer: Referer。
+        ua: User-Agent，空串用默认。
         timeout: 单帧超时。
         logger: 可选日志器。
 
@@ -483,7 +507,7 @@ async def extract_many(
                 ffmpeg,
                 "-nostdin", "-y",
                 "-loglevel", "error",
-                *_header_args(referer, url),
+                *_header_args(referer, url, ua),
                 *_net_args(url),
                 "-ss", f"{max(0.0, ts):.3f}",
                 "-i", url,
@@ -517,6 +541,7 @@ async def download_audio(
     *,
     max_seconds: int = 600,
     referer: str = "https://www.bilibili.com/",
+    ua: str = "",
     timeout: float = 180.0,
 ) -> bool:
     """只下音频（给 ASR 用）。
@@ -531,6 +556,7 @@ async def download_audio(
         out_path: 输出 wav 路径。
         max_seconds: 最多下多少秒。
         referer: Referer。
+        ua: User-Agent，空串用默认。
         timeout: 超时秒数。
 
     Returns:
@@ -542,7 +568,7 @@ async def download_audio(
         "-nostdin", "-y",
         "-loglevel", "error",
         "-hwaccel", "auto",
-        *_header_args(referer, url),
+        *_header_args(referer, url, ua),
         *_net_args(url),
         "-i", url,
         "-t", str(int(max_seconds)),
@@ -557,3 +583,85 @@ async def download_audio(
     except StreamError:
         return False
     return code == 0 and out_path.exists() and out_path.stat().st_size > 0
+
+
+def _normalize_jpeg(path: Path) -> None:
+    """把下载下来的图片统一转成 JPEG（视觉接口按 image/jpeg 编码）。
+
+    Args:
+        path: 图片文件路径，原地改写。
+    """
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(path) as img:
+            canvas = img.convert("RGB")
+            canvas.save(path, format="JPEG", quality=90)
+    except Exception:  # noqa: BLE001 - 转换失败就保留原图
+        return
+
+
+async def download_images(
+    urls: list[str],
+    out_dir: Path,
+    *,
+    referer: str = "https://www.bilibili.com/",
+    ua: str = "",
+    timeout: float = 20.0,
+    concurrency: int = 6,
+    logger: Any = None,
+) -> list[Path]:
+    """下载图文作品的图片，作为「帧」交给视觉模型。
+
+    抖音图文作品没有视频流，ffmpeg 没法抽帧；这里的每张图就是它的全部画面。
+
+    Args:
+        urls: 图片直链列表。
+        out_dir: 输出目录。
+        referer: Referer。
+        ua: User-Agent，空串用默认。
+        timeout: 单张超时秒数。
+        concurrency: 并发数。
+        logger: 可选日志器。
+
+    Returns:
+        list[Path]: 下载成功的图片路径（文件名 f_0000.jpg 递增，与视频帧一致）。
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    headers = {
+        "User-Agent": (ua or "").strip() or _UA,
+        "Referer": referer,
+        "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+    }
+    semaphore = asyncio.Semaphore(max(1, concurrency))
+    results: dict[int, Path] = {}
+
+    async def _one(index: int, url: str) -> None:
+        """下载一张图。
+
+        Args:
+            index: 序号。
+            url: 图片地址。
+        """
+        async with semaphore:
+            target = out_dir / f"f_{index:04d}.jpg"
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(timeout, connect=min(timeout, 8.0)),
+                    follow_redirects=True,
+                    headers=headers,
+                ) as client:
+                    resp = await client.get(url)
+                if resp.status_code != 200 or not resp.content:
+                    return
+                target.write_bytes(resp.content)
+                _normalize_jpeg(target)
+                results[index] = target
+            except Exception:  # noqa: BLE001 - 单张失败跳过
+                return
+
+    await asyncio.gather(*(_one(i, url) for i, url in enumerate(urls)))
+    ordered = [results[i] for i in sorted(results)]
+    if logger is not None:
+        logger.info("看视频：图文下载 %d/%d 张成功", len(ordered), len(urls))
+    return ordered

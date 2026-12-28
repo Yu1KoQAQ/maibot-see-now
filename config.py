@@ -236,6 +236,13 @@ class AnswerConfig(PluginConfigBase):
         default=300, ge=50, le=2000,
         json_schema_extra=_cn("字数上限（超过按 2 倍截断）", hidden=True),
     )
+    persona_voice: bool = Field(
+        default=True,
+        json_schema_extra=_cn(
+            "按人设卡说话",
+            "看完视频后那段话按宿主当前人设卡的口吻讲（实时读，换人设自动跟）。关掉就是中性的讲解口吻。",
+        ),
+    )
 
 
 class AudioConfig(PluginConfigBase):
@@ -371,9 +378,9 @@ class BudgetConfig(PluginConfigBase):
 
 
 class CredentialConfig(PluginConfigBase):
-    """B站登录（取字幕要用）。"""
+    """B站 / 抖音登录（B站取字幕要用，抖音 Cookie 选填）。"""
 
-    __ui_label__ = "B站登录"
+    __ui_label__ = "B站 / 抖音登录"
     __ui_icon__ = "key"
     __ui_order__ = 7
 
@@ -382,6 +389,14 @@ class CredentialConfig(PluginConfigBase):
         json_schema_extra=_cn(
             "SESSDATA（推荐扫码，不用手填）",
             "在聊天里发 /see_login 扫码最省事。要手填就从浏览器登录B站后复制 Cookie 里的 SESSDATA。不登录拿不到 CC 字幕。",
+        ),
+    )
+    douyin_cookie: str = Field(
+        default="",
+        json_schema_extra=_cn(
+            "抖音 Cookie（选填）",
+            "留空也能看抖音分享链接（匿名解析画面和标题）。填了才会额外取抖音官方 AI 总结/章节要点，内容理解更准。"
+            "从浏览器登录 douyin.com 后复制整段 Cookie 填这里；不填不影响看。",
         ),
     )
     bili_jct: str = Field(default="", json_schema_extra=_cn("bili_jct", hidden=True))

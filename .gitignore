@@ -1,5 +1,9 @@
+# 运行配置不进版本控制（市场硬规则：根目录禁止 config.toml）
 config.toml
+
 __pycache__/
 *.pyc
+
+# 运行时数据
 data/
 *.enc

@@ -1,9 +1,9 @@
 {
   "manifest_version": 2,
   "id": "local.whale.see",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "name": "看完再说",
-  "description": "发个B站链接，她真的看完再说话。长视频分段逐段看、逐段记笔记，再从头到尾讲给你听。",
+  "description": "发个B站或抖音链接，她真的看完再说话。长视频分段逐段看、逐段记笔记，还会按当前人设卡的口吻讲给你听。",
   "author": {
     "name": "Yu1KoQAQ",
     "url": "https://github.com/Yu1KoQAQ/maibot-see-now"
@@ -16,7 +16,7 @@
   },
   "host_application": {
     "min_version": "1.4.0",
-    "max_version": "1.4.99"
+    "max_version": "1.5.99"
   },
   "sdk": {
     "min_version": "2.6.0",
@@ -48,6 +48,7 @@
     "send.text",
     "send.image",
     "llm.generate",
+    "personality.get_current",
     "message.get_recent"
   ],
   "plugin_type": "media",

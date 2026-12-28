@@ -45,7 +45,9 @@ _SHORT_HOSTS = (
 )
 #: 短链。⚠️ 协议可省——QQ 里经常贴成 `b23.tv/xxxx`（没有 https://）。
 _SHORT_RE = re.compile(
-    r"(?:https?://)?(?:" + "|".join(h.replace(".", r"\.") for h in _SHORT_HOSTS) + r")/([0-9A-Za-z]+)",
+    r"(?<![0-9A-Za-z.\-])(?:https?://)?(?:"
+    + "|".join(h.replace(".", r"\.") for h in _SHORT_HOSTS)
+    + r")/([0-9A-Za-z]+)",
     re.IGNORECASE,
 )
 
@@ -64,6 +66,27 @@ _URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: 抖音短链域名（v.douyin.com / jx.douyin.com）。
+#:
+#: 2026-12-17 实测：分享文本 `https://v.douyin.com/demo123/` 302 到
+#: `https://www.iesdouyin.com/share/video/{vid}/`，不需要登录就能解析。
+_DOUYIN_SHORT_HOSTS = ("v.douyin.com", "jx.douyin.com")
+
+#: 抖音短链。协议同样可省（分享文本里常带 https://，转贴时可能丢掉）。
+_DOUYIN_SHORT_RE = re.compile(
+    r"(?<![0-9A-Za-z.\-])(?:https?://)?(?:"
+    + "|".join(h.replace(".", r"\.") for h in _DOUYIN_SHORT_HOSTS)
+    + r")/([0-9A-Za-z_\-]+)",
+    re.IGNORECASE,
+)
+
+#: 抖音视频页链接：www.douyin.com/video/{id}、m.douyin.com/share/video/{id}、
+#: www.iesdouyin.com/share/video/{id}。
+_DOUYIN_URL_RE = re.compile(
+    r"(?<![0-9A-Za-z.\-])(?:https?://)?(?:(?:www\.|m\.)?(?:ies)?douyin\.com/(?:share/)?video/)(\d+)",
+    re.IGNORECASE,
+)
+
 #: 分 P 参数 ?p=2
 _PAGE_RE = re.compile(r"[?&]p=(\d+)")
 
@@ -76,8 +99,8 @@ class VideoRef:
     """一个被认出来的视频引用。
 
     Attributes:
-        kind: `bvid` / `aid` / `short` / `bangumi`。
-        ident: BV 号（带 BV 前缀）、av 号数字、或短链 slug。
+        kind: `bvid` / `aid` / `short` / `bangumi` / `douyin` / `douyin_short`。
+        ident: BV 号（带 BV 前缀）、av 号数字、短链 slug、或抖音视频 id。
         page: 分 P 序号，1 表示第一 P。
         raw: 原始匹配到的文本，便于日志排查。
     """
@@ -158,6 +181,15 @@ def find_video(text: str) -> VideoRef | None:
         kind, num = m.group(1).lower(), m.group(2)
         return VideoRef("bangumi", f"{kind}{num}", 1, m.group(0))
 
+    # 抖音视频页链接排在抖音短链前：完整链接直接带视频 id，省一次重定向。
+    m = _DOUYIN_URL_RE.search(text)
+    if m:
+        return VideoRef("douyin", m.group(1), 1, m.group(0))
+
+    m = _DOUYIN_SHORT_RE.search(text)
+    if m:
+        return VideoRef("douyin_short", m.group(1), 1, m.group(0))
+
     m = _SHORT_RE.search(text)
     if m:
         return VideoRef("short", m.group(1), 1, m.group(0))
@@ -184,20 +216,35 @@ def find_all_videos(text: str) -> list[VideoRef]:
     """
     if not text:
         return []
-    found: list[tuple[int, VideoRef]] = []
+    found: list[tuple[int, int, VideoRef]] = []
     for m in _URL_RE.finditer(text):
-        found.append((m.start(), _ref_from_url(m, text)))
+        found.append((m.start(), m.end(), _ref_from_url(m, text)))
+    for m in _BANGUMI_RE.finditer(text):
+        kind, num = m.group(1).lower(), m.group(2)
+        found.append((m.start(), m.end(), VideoRef("bangumi", f"{kind}{num}", 1, m.group(0))))
+    for m in _DOUYIN_URL_RE.finditer(text):
+        found.append((m.start(), m.end(), VideoRef("douyin", m.group(1), 1, m.group(0))))
+    for m in _DOUYIN_SHORT_RE.finditer(text):
+        found.append((m.start(), m.end(), VideoRef("douyin_short", m.group(1), 1, m.group(0))))
     for m in _SHORT_RE.finditer(text):
-        found.append((m.start(), VideoRef("short", m.group(1), 1, m.group(0))))
+        found.append((m.start(), m.end(), VideoRef("short", m.group(1), 1, m.group(0))))
+
+    # 裸 BV/av 号如果落在完整链接里（`/video/BV...?p=3`），不能再单独算一条，
+    # 否则同一个视频会被拆成 p3 和 p1 两条重复引用。
+    url_spans = [(s, e) for s, e, _ in found]
     for m in _BV_RE.finditer(text):
-        found.append((m.start(), VideoRef("bvid", "BV" + m.group(1), 1, m.group(0))))
+        if any(s <= m.start() < e for s, e in url_spans):
+            continue
+        found.append((m.start(), m.end(), VideoRef("bvid", "BV" + m.group(1), 1, m.group(0))))
     for m in _AV_RE.finditer(text):
-        found.append((m.start(), VideoRef("aid", m.group(1), 1, m.group(0))))
+        if any(s <= m.start() < e for s, e in url_spans):
+            continue
+        found.append((m.start(), m.end(), VideoRef("aid", m.group(1), 1, m.group(0))))
 
     found.sort(key=lambda item: item[0])
     seen: set[str] = set()
     out: list[VideoRef] = []
-    for _, ref in found:
+    for _, _end, ref in found:
         if ref.key in seen:
             continue
         seen.add(ref.key)
@@ -235,7 +282,7 @@ def strip_links(text: str) -> str:
     if not text:
         return ""
     out = text
-    for regex in (_URL_RE, _SHORT_RE):
+    for regex in (_URL_RE, _BANGUMI_RE, _DOUYIN_URL_RE, _DOUYIN_SHORT_RE, _SHORT_RE):
         out = regex.sub(" ", out)
     return out.strip()
 
