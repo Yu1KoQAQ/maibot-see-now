@@ -150,8 +150,16 @@ def _ref_from_url(match: "re.Match[str]", text: str) -> VideoRef:
         VideoRef: 归一后的引用。
     """
     ident = match.group(1)
-    page = _page_of(text[match.start(): match.start() + 200])
+    # 2027-01-01（v0.8.5）：只解析紧跟在当前链接后面的 query，别把后文别的链接/普通文字里的 ?p= 算到前一个视频头上。
+    tail = text[match.end():]
+    query = ""
+    if tail[:1] in ("?", "&"):
+        qm = re.match(r"[?&][A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]*", tail)
+        query = qm.group(0) if qm else ""
+    page = _page_of(query)
     if ident.upper().startswith("BV"):
+        # 链接大小写不敏感，但 B 站 bvid 规范是大写 BV 前缀；统一后再当缓存键/请求参数。
+        ident = "BV" + ident[2:]
         return VideoRef("bvid", ident, page, match.group(0))
     return VideoRef("aid", ident[2:], page, match.group(0))
 

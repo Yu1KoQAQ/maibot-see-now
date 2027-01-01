@@ -232,14 +232,27 @@ class Store:
             return f"今天的 token 额度用完了（{self._budget.tokens}）"
         return ""
 
-    def record(self, tokens: int) -> None:
+    def check_music_budget(self, daily_tokens: int) -> str:
+        """听歌的额度检查：只听 token 额度，不占「每天看几个视频」的名额。
+
+        2026-12-31 修：原来听歌走 check_budget，既吃视频名额、超限文案还说
+        「今天已经看了 N 个视频了」，听满 30 首就误报。
+        """
+        self._roll_over()
+        if daily_tokens > 0 and self._budget.tokens >= daily_tokens:
+            return f"今天的听歌 token 额度用完了（{self._budget.tokens}）"
+        return ""
+
+    def record(self, tokens: int, *, count_video: bool = True) -> None:
         """记一次消费。
 
         Args:
             tokens: 本次估算的 token 数。
+            count_video: 是否计入「今天看了几个视频」。听歌传 False（只记 token 与冷却时间）。
         """
         self._roll_over()
-        self._budget.videos += 1
+        if count_video:
+            self._budget.videos += 1
         self._budget.tokens += max(0, int(tokens))
         self._budget.last_watch_at = time.time()
         self._save_budget()

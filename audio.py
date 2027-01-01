@@ -113,6 +113,19 @@ def _normalize(text: str) -> str:
     return out.strip()
 
 
+def _join_texts(texts: list[str]) -> str:
+    """2027-01-01（v0.8.5）：拼接字幕/转写纯文本。中文直接连；两边都是 ASCII 字母数字时补一个空格，英文单词不粘连。"""
+    out = ""
+    for raw in texts:
+        t = str(raw or "")
+        if not t:
+            continue
+        if out and out[-1].isascii() and out[-1].isalnum() and t[0].isascii() and t[0].isalnum():
+            out += " "
+        out += t
+    return out
+
+
 def from_subtitle(
     lines: list[tuple[float, str]],
     duration: float = 0.0,
@@ -132,7 +145,7 @@ def from_subtitle(
     if not lines:
         return Transcript(source="none", duration=duration)
 
-    joined = _normalize("".join(text for _ts, text in lines))
+    joined = _normalize(_join_texts([text for _ts, text in lines]))
     truncated = len(joined) > MAX_SUBTITLE_CHARS
     if truncated:
         joined = joined[:MAX_SUBTITLE_CHARS]
@@ -300,7 +313,7 @@ async def transcribe(
         except Exception as exc:  # noqa: BLE001
             return "", [], f"转写失败：{exc}"
 
-        return "".join(text for _ts, text in lines), lines, ""
+        return _join_texts([text for _ts, text in lines]), lines, ""
 
     try:
         text, lines, error = await asyncio.wait_for(

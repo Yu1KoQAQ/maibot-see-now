@@ -118,14 +118,28 @@ class DetectConfig(PluginConfigBase):
         default="mention_or_private",
         json_schema_extra=_cn(
             "什么时候看",
-            "群里要 @ 她、私聊直接看（默认）；always = 群里任何链接都看，烧 token 快；off = 只响应 /see 命令。",
+            "自动直发打开时生效：群里要 @、私聊直接看。",
         ),
     )
     suppress_bare_link_reply: bool = Field(
         default=True,
         json_schema_extra=_cn(
-            "纯链接消息只回一条",
-            "他只发了个链接没说话时，让她别先敷衍一句，直接等看完的结果。关掉会变成「一句话 + 分析」两条。",
+            "纯链接只回一条",
+            "自动直发打开时生效：只发链接时，不先敷衍一句。",
+        ),
+    )
+    direct_send_enabled: bool = Field(
+        default=False,
+        json_schema_extra=_cn(
+            "自动直发",
+            "Bot 不调用工具时可以打开；默认关，让它自己调工具看/听。",
+        ),
+    )
+    long_video_direct_minutes: float = Field(
+        default=15.0, ge=0, le=600,
+        json_schema_extra=_cn(
+            "长视频转后台（分钟）",
+            "超过这个时长就交给后台慢慢看、看完直接发评价；0=关闭。deep 档按分段线(8分钟)提前转。",
         ),
     )
     cooldown_seconds: float = Field(
@@ -143,6 +157,10 @@ class DetectConfig(PluginConfigBase):
     ignore_if_annotated: bool = Field(
         default=True,
         json_schema_extra=_cn("已被别的插件标注就不重复回", hidden=True),
+    )
+    tool_soft_timeout_seconds: float = Field(
+        default=45.0, ge=0, le=55,
+        json_schema_extra=_cn("工具同步等待软超时（秒）", hidden=True),
     )
 
 
@@ -224,8 +242,22 @@ class AnswerConfig(PluginConfigBase):
         default="brief",
         json_schema_extra=_cn(
             "回答风格",
-            "brief 三句话（默认）；detailed 分点 + 时间戳；deep 概述 + 分段细讲 + 引用原话 + 评论观点 + 感受。"
+            "brief 简单说几句（默认）；detailed 分点 + 时间戳；deep 概述 + 分段细讲 + 引用原话 + 评论观点 + 感受。"
             "长视频想看完整拆解就选 deep。",
+        ),
+    )
+    lyrics_audio_enabled: bool = Field(
+        default=False,
+        json_schema_extra=_cn(
+            "有歌词也听音轨",
+            "默认关：有歌词只读歌词和评论。打开后也听音轨看频谱图，更有听感（稍慢、略费 token）。",
+        ),
+    )
+    quote_video_reply: bool = Field(
+        default=True,
+        json_schema_extra=_cn(
+            "评价引用原视频消息",
+            "默认开：看完视频发的评价，第一条消息引用原视频链接。关掉后不强挂引用，后台评价和同步评价都按此开关。",
         ),
     )
     include_timestamps: bool = Field(
@@ -255,13 +287,13 @@ class AudioConfig(PluginConfigBase):
     fetch_comments: bool = Field(
         default=True,
         json_schema_extra=_cn(
-            "取热门评论",
-            "评论区能补视频本身没讲的东西：哪个点全场共鸣、什么背景视频里没说。只取一级评论，按信息量排序。",
+            "取热门评论（仅B站）",
+            "评论区能补视频本身没讲的东西：哪个点全场共鸣、什么背景视频里没说。只取 B 站一级评论、按信息量排序（抖音暂不支持）。",
         ),
     )
     comment_limit: int = Field(
-        default=12, ge=0, le=30,
-        json_schema_extra=_cn("取几条评论", "太多会稀释重点。"),
+        default=12, ge=0, le=20,
+        json_schema_extra=_cn("取几条评论", "默认 12，最多 20 条（B站接口单页上限）；太多会稀释重点。"),
     )
     prefer_subtitle: bool = Field(
         default=True,

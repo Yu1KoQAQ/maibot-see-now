@@ -7,11 +7,17 @@ enabled = true
 [detect]
 trigger_mode = "mention_or_private"   # 群里要@她、私聊直接看 | always | off
 suppress_bare_link_reply = true
+# 自动直发：默认关 = 让 Bot 自己调工具看/听；Bot 不调用工具时可以改成 true（可能重复发）。
+direct_send_enabled = false
+# 2026-12-31 新增：工具看视频超过这个时长就转后台慢慢看、看完直接发评价；0=关闭。deep 档按分段线(8分钟)提前转。
+long_video_direct_minutes = 15.0
 # --- 页面不显示 ---
 cooldown_seconds = 30.0
 ack_first = false
 ack_delay_ms = 800
 ignore_if_annotated = true
+# 工具同步等待软超时（秒）：超时把任务交给后台继续等并直接发评价；0=关闭。
+tool_soft_timeout_seconds = 45.0
 
 [frames]
 read_depth = "standard"   # quick 快速 | standard 标准 | deep 精读
@@ -30,8 +36,12 @@ auto_sheet_threshold_seconds = 120
 stamp_timestamps = true
 
 [answer]
-style = "brief"   # brief 三句话 | detailed 分点 | deep 细讲
+style = "brief"   # brief 简单说几句 | detailed 分点 | deep 细讲
 persona_voice = true   # 看完后那段话按人设卡口吻讲（配置页「怎么说」里可关）
+# 2026-12-31 新增：有歌词也听音轨。默认 false = 有歌词只读歌词和评论；true = 有歌词也分析音轨+频谱图（稍慢、略费 token）。
+lyrics_audio_enabled = false
+# 2027-01-01 新增：视频评价引用原视频消息。默认 true = 评价第一条挂引用（后台/同步都适用）；false = 不强制挂。
+quote_video_reply = true
 # --- 页面不显示 ---
 include_timestamps = false
 max_chars = 300

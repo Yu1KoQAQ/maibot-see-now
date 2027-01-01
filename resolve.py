@@ -226,10 +226,10 @@ async def expand_short(ref: VideoRef, timeout: float = DEFAULT_TIMEOUT) -> Video
         raise ResolveError("short_expand_failed", str(exc)) from exc
 
     # 从最终 URL 里抠 BV 号（re 已在模块顶部导入，这里不能再 import，否则遮蔽）
-    m = re.search(r"(BV[0-9A-Za-z]{10})", final)
+    m = re.search(r"(BV[0-9A-Za-z]{10})", final, re.IGNORECASE)
     if not m:
         raise ResolveError("short_no_bvid", final[:120])
-    return VideoRef("bvid", m.group(1), ref.page, ref.raw)
+    return VideoRef("bvid", "BV" + m.group(1)[2:], ref.page, ref.raw)
 
 
 async def expand_bangumi(ref: VideoRef, timeout: float = DEFAULT_TIMEOUT) -> VideoRef:
@@ -271,10 +271,10 @@ async def expand_bangumi(ref: VideoRef, timeout: float = DEFAULT_TIMEOUT) -> Vid
     except Exception as exc:  # noqa: BLE001
         raise ResolveError("bangumi_failed", str(exc)) from exc
 
-    m = re.search(r'"bvid":"(BV[0-9A-Za-z]{10})"', html)
+    m = re.search(r'"bvid":"(BV[0-9A-Za-z]{10})"', html, re.IGNORECASE)
     if not m:
         raise ResolveError("bangumi_no_bvid", f"{ident} 页面里没找到 bvid")
-    bvid = m.group(1)
+    bvid = "BV" + m.group(1)[2:]
     # resolve.py 没有 logger（本模块只做纯解析，日志在 plugin.py 记）
     return VideoRef("bvid", bvid, 1, ref.raw)
 
@@ -373,8 +373,9 @@ async def fetch_info(
         chosen = (cid, info.duration)
 
     info.cid = int(chosen[0])
-    if ref.page > 1 and chosen[1] > 0:
-        # 分 P 的时长和总时长不一样，以分 P 为准
+    if chosen[1] > 0:
+        # 2027-01-01（v0.8.5）：B 站多 P 的 data.duration 是全系列总时长，第 1 P 也要用 pages 里自己的时长。
+        # 只对 ref.page > 1 覆盖会让默认链接/第 1 P 按总时长排帧、切段，后半时间点全 seek 不到。
         info.duration = float(chosen[1])
 
     if not info.cid:
@@ -581,13 +582,24 @@ async def fetch_comments(
         list[str]: 评论文本，按点赞降序；失败返回空列表。
     """
     if not info.aid:
+        # 2026-12-31：抖音视频没有 B 站 aid，本来就不支持评论；写明原因，别静默当「0 条热评」。
+        try:
+            info.extra["comments_error"] = (
+                "抖音视频暂不支持取评论"
+                if str(info.platform or "").lower() == "douyin"
+                else "没有B站aid（非B站视频），取不到评论"
+            )
+        except Exception:  # noqa: BLE001
+            pass
         return []
 
     params = {
         "type": 1,
         "oid": info.aid,
         "sort": 2,      # 2 = 按热度
-        "ps": min(30, max(limit * 2, 20)),
+        # 2026-12-31 修：B站旧回复接口 ps 上限是 20，传 21~30 会返回 code=-400
+        # 「ps out of bounds」且 data 为空——之前默认 limit=12 → ps=24 → 全部视频评论恒为 0 条。
+        "ps": min(20, max(limit * 2, 20)),
         "pn": 1,
     }
     headers = _headers(f"https://www.bilibili.com/video/{info.bvid}")
@@ -606,15 +618,33 @@ async def fetch_comments(
                 params=params,
             )
             payload = resp.json()
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        try:
+            info.extra["comments_error"] = "网络异常：" + str(exc)[:80]
+        except Exception:  # noqa: BLE001
+            pass
         return []
 
     if int(payload.get("code", -1)) != 0:
+        try:
+            info.extra["comments_error"] = "code=%s %s" % (payload.get("code"), str(payload.get("message") or "")[:60])
+        except Exception:  # noqa: BLE001
+            pass
         return []
 
-    replies = ((payload.get("data") or {}).get("replies") or [])
+    _data = payload.get("data") or {}
+    # 2026-12-31：置顶评论（top_replies）也要；有的视频热评在置顶里。
+    replies = list(_data.get("top_replies") or []) + list(_data.get("replies") or [])
     out: list[tuple[float, str]] = []
+    seen_ids: set[str] = set()
     for item in replies:
+        if not isinstance(item, dict):
+            continue
+        _rpid = str(item.get("rpid") or "")
+        if _rpid and _rpid in seen_ids:
+            continue
+        if _rpid:
+            seen_ids.add(_rpid)
         content = item.get("content") or {}
         text = str(content.get("message") or "").strip()
         if not text:

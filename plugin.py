@@ -45,9 +45,11 @@ BLOCKING 钩子返回 {"modified_kwargs": {"message": message}} 做注入。
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import shutil
 import sys
+import tempfile
 import time
 import traceback
 import uuid
@@ -62,10 +64,12 @@ _PLUGIN_DIR = Path(__file__).resolve().parent
 if str(_PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_DIR))
 
+import acoustics as AC  # noqa: E402
 import audio as AUD  # noqa: E402
 import frames as FR  # noqa: E402
 import linkdetect as LD  # noqa: E402
 import login as LG  # noqa: E402
+import music as MU  # noqa: E402
 import resolve as RS  # noqa: E402
 import stream as ST  # noqa: E402
 import vision as VS  # noqa: E402
@@ -119,9 +123,21 @@ _Frame = tuple[Path, float]
 
 #: 注入 Planner 的标记头，用于幂等替换（每轮重算，命中就先删再加）
 PLANNER_HEADER = "【这条视频链接我已经在看了（不是话题，别接）】"
+#: 2026-12-31（v0.8.2）：工具路下本轮有未看的视频链接/卡片时，提醒 Planner 别凭标题/封面装看过；v0.8.3 起允许其他消息先回。
+PLANNER_VIDEO_REQUIRED_HEADER = "【这条视频还没真的看】"
+#: 2027-01-01（v0.8.6）：群里别人分享、没有明确 @ 她的视频，不催着看；只提醒「感兴趣想聊的话先看再评价」。
+PLANNER_VIDEO_OPTIONAL_HEADER = "【群里分享的视频，不必特意看】"
 
 #: 解析评价发出后的「别重看」注入标记头（同上，幂等用）
 SPOKE_HEADER = "【这条视频我已经看过、评价也发出去了】"
+#: 2026-12-31（v0.7.1）：听歌后的对应标记头与文案（之前共用视频文案，/see 听歌后会被错告知「刚看完视频」）。
+SPOKE_HEADER_MUSIC = "【这首歌我已经听过、评价也发出去了】"
+#: 2026-12-31（v0.8.1）：后台评价第一条引用原视频消息，引用指令只在这段时间内有效。
+BG_QUOTE_TTL_SECONDS = 30.0
+#: 2027-01-01（v0.8.3）：后台评价开始直发后，Replyer 里排队/迟到的「在看了/等我回来」进度话术在这段时间内不再补发。
+BG_ACK_STALE_SECONDS = 60.0
+#: 2027-01-01（v0.8.4）：工具路同步看完视频后，最终评价从 Planner 定下 reply 到首条出站挂原视频引用的有效期（秒）。
+DIRECT_VIDEO_QUOTE_TTL_SECONDS = 120.0
 
 #: 「别重看」注入窗口（秒）。
 #: ⚠️ 2026-12-11 现场：解析消息 22:00:28 发出（sync 进历史），
@@ -134,6 +150,185 @@ SPOKE_SUPPRESS_SECONDS = 180.0
 
 #: 裸链接抑制的有效期（秒）。before_request 打标，after_response 兜底改 wait 用。
 BARE_SUPPRESS_SECONDS = 120.0
+
+#: 2026-12-31（v0.6.2）：工具看完/听完后多久内的回复要检查开头汇报腔。
+WATCH_REPLY_TTL_SECONDS = 180.0
+#: 2026-12-31（v0.6.4）：工具刚看完/听完时，把完整感受保住交给 Planner 的 reply 意图；
+#: 参考正文最多带这么多字，别把 Planner 的 reply 参数撑爆。
+REVIEW_INTENT_MAX_ANSWER = 600
+#: 2026-12-31（v0.6.5）：工具路最终回复的目标长度与结构。
+#: 宿主断句（rule）单条最大句数默认 8，超过就「保留全文」直接发一整坨（实测 11 段被并成一条）。
+#: 主人认可的「之前讲解方式」：三段式、约 160~210 字——第一段交代内容，第二段最戳的细节，第三段收自己感受。
+#: 所以让她像发微信一样分 3 小段（段间换行），每段只写一句完整的话（句号）、句中最多一个逗号（并列用顿号/冒号），
+#: 这样宿主规则断句最坏 3 段 × 2 = 6 段 ≤ 8，不会触发「超限保留全文」，再自动合成 3 条气泡。
+REVIEW_REPLY_TARGET_CHARS = 210
+#: 2026-12-31（v0.6.6）：听歌的回复风格和视频分开——视频沿用主人认可的「讲解三段式」，
+#: 听歌恢复主人认可的图二「随口听后感」：2~3 条短消息，每条一句话 20~45 字、最多一个逗号，
+#: 整段约 80~150 字，像刚听完歌跟朋友安利/犯花痴/吐槽，不套视频的「讲了什么→第一反应→细节」讲解模板。
+MUSIC_REPLY_TARGET_CHARS = 150
+
+#: 2026-12-31（v0.6.8）：按配置页「回答风格」分档，不再把 detailed/deep 一律按 brief 长度压。
+#: 不论哪档都保持「3 段 / 每条一句话 / 句中最多一个逗号」，保证宿主规则断句最坏 ≤ 6 段（≤ 8）。
+#: 想写长一点时用顿号、冒号或**中文分号**分层——宿主规则断句只按换行、句号、逗号和半角分号切，
+#: 中文分号/顿号/冒号不会增加句段数。
+VIDEO_REVIEW_STYLE_GUIDE = {
+    "brief": (
+        "把刚才的观感像平时讲解那样自然说出来：分 3 小段（段与段之间换行），"
+        "每段只讲一个点、只写一句完整的话（结尾句号），句中最多用一个逗号（并列用顿号、解释用冒号、分层用中文分号），"
+        "每段约 50~70 字，整段约 160~210 字。"
+        "第一段用一句话交代视频讲了什么或你的第一反应；"
+        "第二段说你最戳的细节——一两处画面、原话或笑点；"
+        "第三段收一句自己的心情或带点自嘲的联想。"
+        "下面只是给你回忆的参考，别整段照抄，挑最想说的两三处用自己的话自然说："
+    ),
+    "detailed": (
+        "把刚才的观感像平时讲解那样自然说出来：分 3 小段（段与段之间换行），"
+        "每段只讲一个点、只写一句完整的话（结尾句号），句中最多用一个逗号（并列用顿号、解释用冒号、分层用中文分号），"
+        "每段约 90~130 字，整段约 280~380 字。"
+        "第一段用一句话交代视频的主要内容、走向和你的第一反应；"
+        "第二段展开你最戳的两三处细节——画面、原话、笑点或评论区提到的点；"
+        "第三段说你的整体感受、评价或带点自嘲的联想。"
+        "下面只是给你回忆的参考，别整段照抄，挑最值得说的几处用自己的话自然说："
+    ),
+    "deep": (
+        "把刚才的观感像平时讲解那样自然说出来：分 3 小段（段与段之间换行），"
+        "每段只讲一个点、只写一句完整的话（结尾句号），句中最多用一个逗号（并列用顿号、解释用冒号、分层用中文分号），"
+        "每段约 110~150 字，整段约 340~470 字。"
+        "第一段用一句话交代视频的核心内容、结构和你的第一反应；"
+        "第二段细说你最戳的三四处细节——画面、原话、笑点或评论区提到的点；"
+        "第三段说你的整体感受、评价或带点自嘲的联想。"
+        "下面只是给你回忆的参考，别整段照抄，挑最值得说的几处用自己的话自然说："
+    ),
+}
+MUSIC_REVIEW_STYLE_GUIDE = {
+    "brief": (
+        "把刚才的听后感像刚听完歌随口跟朋友安利、犯花痴或吐槽那样说出来（不是讲解视频）："
+        "分 2~3 条短消息（每条之间换行），每条只说一句话（结尾可用句号或～）、句中最多一个逗号（并列用顿号、解释用冒号、分层用中文分号），"
+        "每条约 20~45 字，整段约 80~150 字。"
+        "第一条直接说你听完的整体感觉（软乎乎、心里酸酸的、好上头……）；"
+        "第二条挑最戳你的一句歌词画面，或哪里轻轻低唱、哪里突然热闹起来的听感；"
+        "第三条接热评里的梗，或带一句自己的小情绪、俏皮联想。"
+        "下面只是给你回忆的参考，别整段照抄、别写成乐评或播报，用自己的话自然说："
+    ),
+    "detailed": (
+        "把刚才的听后感像刚听完歌随口跟朋友安利、犯花痴或吐槽那样说出来（不是讲解视频）："
+        "分 3 条短消息（每条之间换行），每条只说一句话（结尾可用句号或～）、句中最多一个逗号（并列用顿号、解释用冒号、分层用中文分号），"
+        "每条约 45~75 字，整段约 150~230 字。"
+        "第一条说听完的整体感觉和第一印象；"
+        "第二条挑最戳你的一两句歌词画面，或细说这段旋律的听感变化；"
+        "第三条接一两句热评里的梗或背景，再收自己的小情绪或俏皮联想。"
+        "下面只是给你回忆的参考，别整段照抄、别写成乐评或播报，用自己的话自然说："
+    ),
+    "deep": (
+        "把刚才的听后感像刚听完歌随口跟朋友安利、犯花痴或吐槽那样说出来（不是讲解视频）："
+        "分 3 条短消息（每条之间换行），每条只说一句话（结尾可用句号或～）、句中最多一个逗号（并列用顿号、解释用冒号、分层用中文分号），"
+        "每条约 70~110 字，整段约 220~330 字。"
+        "第一条说听完的整体感觉和第一印象；"
+        "第二条细说最戳你的一两句歌词画面、或旋律和听感的变化；"
+        "第三条多接两句热评里的梗、背景或不同观点，再收自己的整体感受或俏皮联想。"
+        "下面只是给你回忆的参考，别整段照抄、别写成乐评或播报，用自己的话自然说："
+    ),
+}
+
+#: 2026-12-31（v0.6.7）：我们补进 reply_intent 的引导开头（含历史版本）。
+#: Planner 会在下一轮模仿历史里自己上一次被补过的 reply 调用，把旧引导+旧参考原样抄进新 intent；
+#: 钩子再追加一次就会变成两遍。追加前先从这些标记处截断，只留 Planner 本轮自己写的那句意图。
+REVIEW_GUIDE_MARKERS = (
+    "把这份感受完整说出来，像平时聊天一样分成",
+    "把刚才的观感像平时讲解那样自然说出来",
+    "把刚才的听后感像刚听完歌随口",
+)
+
+#: 只认「开头单独成句」的汇报词：后面必须跟标点/空白/行尾，正常句子「看完了这部纪录片」不动。
+_REPORT_OPENER_RE = re.compile(
+    r"^\s*(?:我)?(?:刚)?(?:看完了|看过了|刚看完|听完了|听过了|刚听完)"
+    r"(?:呀|啊|啦|咯|喽|哦|喔)?"
+    r"(?:\s*[，,。.!！~～…、：:;；\-—]+|\s+|$)"
+)
+
+
+def _strip_report_opener(text: str) -> str:
+    """去掉回复开头单独成句的汇报腔「看完了 / 听完了」，其余内容一个字不动。
+
+    2026-12-31（v0.6.2）：主人说提示词不要限得太紧。与其在提示词里列一堆禁词，
+    不如只在这里轻轻摘掉开头那一个词：\
+      「看完了\n谁在你没人要的时候…」→「谁在你没人要的时候…」
+      「听完了～旋律是好听的」→「旋律是好听的」
+    不碰后面的正文；「看完了这部纪录片，我很喜欢」这种连贯句子不动；
+    整条只有「看完了」也不清空（宁可留着，别发出空消息）。
+    """
+    s = str(text or "")
+    m = _REPORT_OPENER_RE.match(s)
+    if not m:
+        return s
+    rest = s[m.end():].lstrip()
+    if not rest:
+        return s
+    return rest
+
+
+def _progress_ack_norm(text: str) -> str:
+    """把一句确认话术压成只剩文字/数字，用于核对 Replyer 被宿主拆出的各段气泡。"""
+    return "".join(ch for ch in str(text or "") if ch.isalnum())
+
+
+def _direct_quote_norm(text: str) -> str:
+    """2027-01-01（v0.8.4）：同步评价出站前核对用的文本归一化（去零宽、折叠空白）。"""
+    s = str(text or "").replace("\u200b", "").replace("\ufeff", "")
+    return " ".join(s.split()).strip()
+
+
+def _looks_like_watch_progress_ack(text: str) -> bool:
+    """识别「收到，视频在看了 / 等我一会儿回来评价」这类**进度确认**，不拦正式评价。
+
+    2027-01-01 13:37 现场：软超时转后台后 Planner 让 Replyer 生成「收到收到…视频在看了，
+    等我一会儿回来评价！」，但 Replyer 重生成花了几秒；后台 VLM 先看完并直发了评价，
+    这两句进度确认才姗姗来迟，变成「已经评价完却还在说在看了」的冲突。
+    这里只认短句、没出现「看完了/看过了」等完成表述的进度确认；正式评价不动。
+    """
+    raw = str(text or "").strip()
+    if not raw or len(raw) > 80:
+        return False
+    norm = _progress_ack_norm(raw)
+    if not norm:
+        return False
+    # 已完成的表述不是「还在看」；哪怕句子里有「在看了」字样也不拦。
+    if any(w in norm for w in (
+        "看完了", "看完啦", "看过了", "已经看完", "刚看完",
+        "看回来了", "评价来了", "看完回来", "看完了回来",
+    )):
+        return False
+    # 「视频在看了 / 在看了在看了 / 看上头了」这类本身就像在看视频的进度话术。
+    if any(w in norm for w in ("在看了", "在看啦", "在看呀", "看上头了", "在刷视频")):
+        return True
+    # 「正在看 / 还在看呢 / 正看着」单独出现可能只是「那本书我还在看呢」这类普通聊天；
+    # 只有整句以确认词/视频指代开头时才算进度确认。
+    ack_prefixes = (
+        "收到", "好哒", "好的", "好嘞", "好哦", "行", "嗯", "知道", "了解", "明白",
+        "ok", "OK", "Ok", "没问题", "在看了", "在看啦", "在看呀", "正在看", "正看着",
+        "视频", "这期", "这个视频", "它", "等我", "等会", "待会", "稍等", "马上", "这就",
+    )
+    if norm.startswith(ack_prefixes) and any(w in norm for w in (
+        "正在看", "正看着", "还在看", "看着呢", "在看呢", "正刷着", "看视频",
+    )):
+        return True
+    # 2027-01-01（v0.8.5）：下面这些「等一下/马上看」太通用，普通聊天也常说
+    # （「好的，等我一下，我看看怎么了」「等我回来再聊这个问题」）。
+    # 只有句子里明确指到视频/这期/看完，才算视频进度确认；否则后台评价刚发出时会把正常回复整条 abort。
+    video_ctx = any(w in norm for w in ("视频", "这期", "本期", "这集", "这视频", "那视频", "看上头"))
+    if video_ctx and any(w in norm for w in (
+        "马上看", "马上看看", "这就看", "这就去看", "我先看", "先去看",
+        "去看啦", "去看咯", "先瞅瞅", "先瞅一眼", "先瞧瞧", "先瞄一眼",
+        "等我回来", "等我一会儿", "等我一下", "等会儿回来", "待会儿回来",
+        "一会回来", "一会儿回来", "等我看完", "等它看完", "看完再回来",
+        "稍等马上回来", "马上就回来", "回来再说", "回来聊", "回来告诉你",
+        "回来跟你说", "回来补", "回来分享", "回来继续", "回来夸", "回来吐槽",
+    )):
+        return True
+    # 「等我一会儿回来评价」自带「评价」这个明确指代，不必再要求出现「视频」二字。
+    if any(w in norm for w in ("回来评价", "回来点评", "回来打分", "回来交评价")):
+        return True
+    return False
 
 
 def _make_system_item(text: str) -> dict[str, Any]:
@@ -216,6 +411,41 @@ _FAILURE_TEXTS: tuple[str, ...] = (
     "我这会儿看不了…",
 )
 
+#: 网易云「听歌」路径的失败文案（与视频分开：不写缓存、不记「已经评价过」）
+_MUSIC_FAILURE_TEXTS: tuple[str, ...] = (
+    "这首歌我打不开…",
+    "这首歌我没听成…",
+    "我这会儿听不了…",
+)
+#: 听歌额度提示（check_music_budget 返回，前缀匹配）——不是成功评价，不记「已说过」。
+_MUSIC_LIMIT_PREFIX = "今天的听歌 token 额度用完了"
+
+
+def _is_music_failure(text: Any) -> bool:
+    """听歌返回的是不是失败/额度提示（不是可用的评价）。
+
+    2026-12-31 修：原来只比对 _MUSIC_FAILURE_TEXTS，额度提示会被当成「评价已发出」
+    写进 _spoke_at，后面几分钟她以为已经说过了。
+    """
+    s = str(text or "").strip()
+    return (s in _MUSIC_FAILURE_TEXTS or s.startswith(_MUSIC_LIMIT_PREFIX)
+            or s.startswith("刚看过/听过一个，还要等 ") or s.startswith("刚看过一个，还要等 "))
+
+
+def _is_video_non_review(text: Any) -> bool:
+    """2027-01-01（v0.8.5）：视频路径返回的是不是失败/额度拒绝/太长拒绝，而不是一份评价。
+
+    这些句子会照常说给用户听，但不能当「看完了」写进评价参考、缓存引用目标或「已说过」记账。
+    """
+    s = str(text or "").strip()
+    if s in _FAILURE_TEXTS:
+        return True
+    if (s.startswith("今天已经看了 ") or s.startswith("今天的 token 额度用完了")
+            or s.startswith("刚看过一个，还要等 ")):
+        return True
+    return bool(re.fullmatch(r"《.*》有 \d+ 分钟，太长了。", s, re.S))
+
+
 #: 参考页，B站对 referer 校验很严
 _REFERER = "https://www.bilibili.com/"
 
@@ -293,6 +523,33 @@ def _bare_residue(text: str) -> str:
     return rest.strip(" :：·.,，。[]【】\t\r\n")
 
 
+def _build_review_guide(kind: str, style: str, ref_text: str) -> str:
+    """按内容类型（music/video）与回答风格（brief/detailed/deep）拼最终回复引导。
+
+    2026-12-31（v0.6.8）：之前无论配置什么风格都按 brief 压长度；现在按风格分档，
+    但每档仍保持「每条一句话 / 句中最多一个逗号」，避免宿主规则断句超过 8 段。
+    """
+    key = str(style or "brief").strip().lower()
+    if key not in ("brief", "detailed", "deep"):
+        key = "brief"
+    table = MUSIC_REVIEW_STYLE_GUIDE if kind == "music" else VIDEO_REVIEW_STYLE_GUIDE
+    return table[key] + str(ref_text)
+
+
+def _tool_review_guide(kind: str, style: str) -> str:
+    """2026-12-31（v0.7.1）：工具 note 用的风格说明。
+
+    直接复用 _build_review_guide，但不带末尾「下面只是给你回忆的参考…：」那句
+    （工具 note 里的参考是上面的 message，不是再挂一段正文），并按配置的
+    回答风格自动选 brief/detailed/deep，不再把工具 note 写死成 brief。
+    """
+    body = _build_review_guide(kind, style, "")
+    cut = body.find("下面只是给你回忆的参考")
+    if cut >= 0:
+        body = body[:cut]
+    return body.rstrip("，,：: ")
+
+
 class SeePlugin(MaiBotPlugin):
     """让麦麦真的看完视频再说话。"""
 
@@ -315,17 +572,48 @@ class SeePlugin(MaiBotPlugin):
         self._cred_store: Any = None
         #: 正在处理的视频（key -> Task），防止钩子和工具重复跑同一个。
         self._inflight: dict[str, asyncio.Task] = {}
+        #: 2026-12-31（v0.8.0）：正在后台看的视频（缓存键 -> 信息）。工具路的长视频 / 软超时交接 / 后台排队都在这里。
+        self._bg_watch: dict[str, dict[str, Any]] = {}
+        #: 2026-12-31（v0.8.1）：会话 -> {视频 ref.key -> {message_id, ts}}；记录发来视频链接那条消息的 ID，后台评价第一条引用它。
+        self._link_msg_ids: dict[str, dict[str, dict[str, Any]]] = {}
+        #: 2026-12-31（v0.8.1）：会话 -> 待引用的后台评价首条（首条发出前由 _speak_review_parts 放，send_service.before_send 钩子消费）。
+        self._bg_quote_pending: dict[str, dict[str, Any]] = {}
+        #: 2027-01-01（v0.8.3）：会话 -> 后台评价开始直发的时间戳；用来拦截迟到的「还在看」进度确认。
+        self._bg_review_sent_at: dict[str, float] = {}
+        #: 2027-01-01（v0.8.3）：会话 -> Replyer 生成的进度确认（ts + 归一化全文）；出站前按气泡核对是否已过时。
+        self._watch_progress_acks: dict[str, list[dict[str, Any]]] = {}
+        #: 2027-01-01（v0.8.3）：会话 -> 正在由插件自己发出的后台评价气泡（归一化文本），出站钩子绝不动它们。
+        self._bg_review_sending: dict[str, set[str]] = {}
+        #: 2027-01-01（v0.8.4）：工具路同步看完视频、由普通 reply 直接发出的评价，也强制首条挂原视频引用。
+        #: 会话 -> {target, ref, ts}：fresh 看完且拿到原视频消息 ID 时记下（Planner 还没选 reply）。
+        self._direct_video_quote_target: dict[str, dict[str, Any]] = {}
+        #: 会话 -> {target, ts}：Planner 的 reply 已被 keep_review_detail 保住，等 Replyer 定稿。
+        self._direct_video_quote_armed: dict[str, dict[str, Any]] = {}
+        #: 会话 -> [{target, texts, ts}]：Replyer 已定稿的待出站文本（整条 + 首段），首条气泡命中即消费。
+        self._direct_video_quote_ready: dict[str, list[dict[str, Any]]] = {}
         #: 待认领的链接：会话 -> (VideoRef, 时间戳)。
         #: 群里常见「先发卡片，再单独 @ 一句」，两条消息分开；
         #: 链接那条没有 @，@ 那条没有链接，谁都触发不了。
         #: 所以把链接先存着，等后面的 @ 消息来认领。
         self._pending: dict[str, tuple[Any, float]] = {}
+        #: 待认领的网易云音乐链接：会话 -> (MusicRef, 时间戳)。与视频分开存，互不覆盖。
+        #: 网易云待 @ 认领：stream_key → (mref, ts, 发链接人的 uid)。只认同一个人认领。
+        self._music_pending: dict[str, tuple[Any, float, str]] = {}
         #: 解析评价发出时间：会话 -> 时间戳（见 SPOKE_SUPPRESS_SECONDS）。
         #: 放内存即可——重载丢掉最多导致一次多余注入，无副作用。
         self._spoke_at: dict[str, float] = {}
+        #: 2026-12-31（v0.7.1）：会话 -> "video" / "music"，给「别重看/别重听」提示按类型选文案和工具名。
+        self._spoke_kind: dict[str, str] = {}
+        #: 2027-01-01（v0.8.5）：会话 -> 刚评价的 ref.key；同一会话很快发来另一条视频时，不能拿旧的「别重看」压新视频。
+        self._spoke_ref: dict[str, str] = {}
         #: 本轮是否刚给 Planner 注入过「裸链接别接」：会话 -> 时间戳。
         #: 给 planner.after_response 用：模型没听话仍要 reply 时改成 wait。
         self._bare_suppress: dict[str, float] = {}
+        #: 2026-12-31（v0.6.2）：刚调过 watch_video_link 的会话 -> 时间戳；回复出站前轻摘开头「看完了/听完了」。
+        self._watch_reply_pending: dict[str, float] = {}
+        #: 2026-12-31（v0.6.4）：刚看完/听完的完整感受（会话 -> {ts, kind, answer}）。
+        #: Planner 随后调 reply 时，用它补全 reply_intent 并把过短的「简短表达」升成「正常回复」。
+        self._watch_review_details: dict[str, dict[str, Any]] = {}
 
     # ---------------- 生命周期 ----------------
 
@@ -387,6 +675,18 @@ class SeePlugin(MaiBotPlugin):
         except Exception:  # noqa: BLE001
             self.set_plugin_config(self.get_plugin_config_data())
             return self.config  # type: ignore[return-value]
+
+    @staticmethod
+    def _direct_send_enabled(cfg: Any) -> bool:
+        """自动直发兜底是否打开（默认关）。
+
+        关着时：视频/网易云链接不抢发，交给 Bot 自己调 watch_video_link 工具；/see 命令照常可用。
+        打开时：钩子认出链接后在后台看完/听完直接发评价（Bot 不调用工具时兜底）。
+        """
+        try:
+            return bool(getattr(cfg.detect, "direct_send_enabled", False))
+        except Exception:  # noqa: BLE001
+            return False
 
     async def _persona_system(self) -> str:
         """读宿主当前人设卡，拼成系统提示；失败回退空串（用默认口吻）。
@@ -489,7 +789,7 @@ class SeePlugin(MaiBotPlugin):
             except Exception:  # noqa: BLE001
                 continue
 
-    async def _speak(self, stream_id: str, text: str) -> None:
+    async def _speak(self, stream_id: str, text: str) -> bool:
         """发一条**她说的**消息（会进她的对话历史）。
 
         用在「我看完了，这个视频讲的是…」这类**属于她的话**上。
@@ -498,10 +798,88 @@ class SeePlugin(MaiBotPlugin):
         Args:
             stream_id: 目标会话。
             text: 文本。
-        """
-        await self._send(stream_id, text, sync=True)
 
-    async def _notice(self, stream_id: str, text: str) -> None:
+        Returns:
+            bool: 真的交给宿主发送成功返回 True；空内容或发送异常返回 False。
+        """
+        return await self._send(stream_id, text, sync=True)
+
+    async def _speak_review_parts(self, stream_id: str, text: str, *, quote_target: str = "") -> bool:
+        """2026-12-31（v0.8.0）：后台直发长评价时按行拆成最多 3 条气泡，逐条进对话历史。
+
+        2026-12-31（v0.8.1）：`quote_target` 非空时，只给第一条气泡挂引用（引用原视频链接那条消息），
+        后续气泡不引用。具体引用参数由 send_service.before_send 钩子 quote_bg_review_first 写入。
+
+        Returns:
+            bool: 至少第一条气泡真的发出返回 True；空内容或第一条就失败返回 False。
+        """
+        raw = str(text or "").strip()
+        if not raw:
+            return False
+        parts = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if len(parts) <= 1:
+            parts = [raw]
+        elif len(parts) > 3:
+            step = (len(parts) + 2) // 3
+            parts = [" ".join(parts[i:i + step]) for i in range(0, len(parts), step)][:3]
+        # 2027-01-01（v0.8.3）：从第一句开始发出就算「后台评价已经在聊天里了」。
+        # Planner 的「在看了/等我回来」确认可能还在 Replyer 里排队；出站钩子按下这个时间拦迟到的进度话术。
+        sent_table = getattr(self, "_bg_review_sent_at", None)
+        if not isinstance(sent_table, dict):
+            sent_table = {}
+            self._bg_review_sent_at = sent_table
+        sent_table[stream_id] = time.time()
+        table = getattr(self, "_bg_quote_pending", None)
+        if not isinstance(table, dict):
+            table = {}
+            self._bg_quote_pending = table
+        delivered = False
+        for i, part in enumerate(parts):
+            if i:
+                await asyncio.sleep(0.35)
+            token = ""
+            if i == 0 and str(quote_target or "").strip():
+                token = uuid.uuid4().hex
+                now = time.time()
+                for k in [k for k, v in table.items()
+                          if not isinstance(v, dict) or now - float(v.get("ts") or 0.0) > BG_QUOTE_TTL_SECONDS]:
+                    table.pop(k, None)
+                table[stream_id] = {
+                    "token": token, "target": str(quote_target).strip(),
+                    "text": part.strip(), "ts": now,
+                }
+            active = getattr(self, "_bg_review_sending", None)
+            if not isinstance(active, dict):
+                active = {}
+                self._bg_review_sending = active
+            part_norm = _progress_ack_norm(part)
+            if part_norm:
+                active.setdefault(stream_id, set()).add(part_norm)
+            try:
+                ok = await self._speak(stream_id, part)
+                if ok is False:
+                    self.ctx.logger.warning(
+                        "看视频：后台评价第 %d/%d 条没有发出去，停止后续气泡", i + 1, len(parts)
+                    )
+                    break
+                delivered = True
+            finally:
+                cur_active = active.get(stream_id)
+                if isinstance(cur_active, set):
+                    cur_active.discard(part_norm)
+                    if not cur_active:
+                        active.pop(stream_id, None)
+                if token:
+                    cur = table.get(stream_id)
+                    if isinstance(cur, dict) and cur.get("token") == token:
+                        table.pop(stream_id, None)
+        if not delivered:
+            # 一条都没送达：撤回「后台评价已在发」的时间戳，避免过时拦截误伤正常进度回复。
+            if isinstance(sent_table, dict) and sent_table.get(stream_id) is not None:
+                sent_table.pop(stream_id, None)
+        return delivered
+
+    async def _notice(self, stream_id: str, text: str) -> bool:
         """发一条**系统回执**（不进她的对话历史）。
 
         ⚠️ 2026-12-02 修（主人现场：「为什么命令的消息她自己能看到」）：
@@ -519,26 +897,32 @@ class SeePlugin(MaiBotPlugin):
         Args:
             stream_id: 目标会话。
             text: 文本。
-        """
-        await self._send(stream_id, text, sync=False)
 
-    async def _send(self, stream_id: str, text: str, *, sync: bool) -> None:
+        Returns:
+            bool: 真的交给宿主发送成功返回 True；否则 False。
+        """
+        return await self._send(stream_id, text, sync=False)
+
+    async def _send(self, stream_id: str, text: str, *, sync: bool) -> bool:
         """统一的发送实现。
 
         Args:
             stream_id: 目标会话。
             text: 文本。
             sync: 是否同步进 Maisaka 对话历史。
+
+        Returns:
+            bool: 成功交给宿主发送返回 True；空内容或发送异常返回 False。
         """
         # ⚠️ 2026-12-03 现场：分析跑完了（vlm 返回 169 字），但消息没发出去，
         # 日志里连一条发送记录都没有。原来这里空 stream_id/text 是**静默 return**，
         # 出问题完全看不见。现在每一步都留痕。
         if not stream_id:
             self.ctx.logger.warning("看视频：发送跳过——stream_id 为空（text %d 字）", len(text or ""))
-            return
+            return False
         if not text:
             self.ctx.logger.warning("看视频：发送跳过——text 为空（stream %s）", stream_id[:12])
-            return
+            return False
         try:
             await self.ctx.call_capability(
                 "send.text",
@@ -548,8 +932,10 @@ class SeePlugin(MaiBotPlugin):
                 maisaka_source_kind="guided_reply" if sync else "plugin_send",
             )
             self.ctx.logger.info("看视频：已发送 %d 字到 %s（sync=%s）", len(text), stream_id[:12], sync)
+            return True
         except Exception as exc:  # noqa: BLE001
             self.ctx.logger.warning("看视频：发送失败（已忽略）%s", exc)
+            return False
 
     def _spawn(self, coro: Any) -> None:
         """把协程丢到后台跑，并记账以便卸载时取消。
@@ -562,6 +948,27 @@ class SeePlugin(MaiBotPlugin):
         task.add_done_callback(self._tasks.discard)
 
     # ---------------- 核心流程 ----------------
+
+    def _video_cache_key(self, ref: Any, stream_id: str, cfg: SeeConfig, ask: str = "") -> str:
+        """视频缓存键：会话 + 回答风格/长度/人设/时间戳/朗读深度 + 本轮问法哈希。
+
+        2026-12-31（v0.7.1）：原来只是 ref.key / ref.key@会话，换回答风格（brief→detailed/deep）、
+        换问法或换会话都会命中旧视频缓存，且写全局 ref.key 会跨会话串结果。
+        这里改成和 _music_cache_key 同思路：同一视频同一风格同一问法才算命中。
+        """
+        base = ref.key + ("@" + str(stream_id) if stream_id else "")
+        ans = getattr(cfg, "answer", None)
+        frames = getattr(cfg, "frames", None)
+        sig = "|".join([
+            str(getattr(ans, "style", "")),
+            str(getattr(ans, "max_chars", "")),
+            "1" if bool(getattr(ans, "persona_voice", False)) else "0",
+            "1" if bool(getattr(ans, "include_timestamps", False)) else "0",
+            str(getattr(frames, "read_depth", "")),
+            " ".join(str(ask or "").split()),
+        ])
+        digest = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:12]
+        return base + "#" + digest
 
     async def watch(
         self, ref: LD.VideoRef, stream_id: str, *, ask: str = ""
@@ -584,11 +991,9 @@ class SeePlugin(MaiBotPlugin):
         if store is None:
             return "我这会儿看不了…", True, False
 
-        # ① 缓存
-        cache_key = ref.key + ("@" + stream_id if stream_id else "")
+        # ① 缓存（v0.7.1：键含会话 + 回答风格/档位/问法；不再用全局 ref.key 兜底，避免换风格/换会话拿到旧评价）
+        cache_key = self._video_cache_key(ref, stream_id, cfg, ask)
         cached = store.get(cache_key, cfg.budget.cache_ttl_hours)
-        if cached is None and stream_id:
-            cached = store.get(ref.key, cfg.budget.cache_ttl_hours)
         if cached is not None and cached.answer:
             self.ctx.logger.info("看视频：缓存命中 %s（直接发缓存结果）", ref.key)
             # fresh=True：缓存命中也发（用户重新分享就是想再看）
@@ -602,7 +1007,7 @@ class SeePlugin(MaiBotPlugin):
         # 钩子 15:38:37 失败发出「这个我没看成」，工具 15:38:54 才成功。
         # 用户看到的是失败那句，以为没看成，其实另一条路径成了。
         # 两条路径跑同一个视频，既浪费 token 又互相打架。
-        existing = self._inflight.get(ref.key)
+        existing = self._inflight.get(cache_key)
         if existing is not None and not existing.done():
             self.ctx.logger.info("看视频：%s 正在处理中，等它", ref.key)
             try:
@@ -630,20 +1035,40 @@ class SeePlugin(MaiBotPlugin):
 
         # S3: 先占位登记再进信号量
         _placeholder = asyncio.get_event_loop().create_future()
-        self._inflight[ref.key] = _placeholder
+        self._inflight[cache_key] = _placeholder
         try:
             async with self._semaphore:
                 # 回查缓存：排队期间可能已有人跑完
-                _c2 = store.get(ref.key, cfg.budget.cache_ttl_hours) if store else None
+                _c2 = store.get(cache_key, cfg.budget.cache_ttl_hours) if store else None
                 if _c2 is not None and _c2.answer:
                     if not _placeholder.done(): _placeholder.set_result(_c2.answer)
-                    self._inflight.pop(ref.key, None)
+                    self._inflight.pop(cache_key, None)
                     return _c2.answer, False, True
+                # 2027-01-01（v0.8.5）：预算/日额度必须在拿到闸门后再查一次。
+                # 入闸前 A 还在跑、还没 record；排队等在这里的 B 当时看到的是旧计数，A 一完成 B 再跑就超限。
+                _reason2 = store.check_budget(cfg.budget.daily_video_limit, cfg.budget.daily_token_budget)
+                if _reason2:
+                    if not _placeholder.done():
+                        _placeholder.set_result(_reason2)
+                    if self._inflight.get(cache_key) is _placeholder:
+                        self._inflight.pop(cache_key, None)
+                    return _reason2, True, False
+                # 冷却也在闸门内复查：A 刚跑完写下 last_watch_at，排队等闸门的 B 不能拿入闸前的旧值直接开跑。
+                _det_cd = getattr(cfg, "detect", None)
+                _cd_sec = float(getattr(_det_cd, "cooldown_seconds", 0.0) or 0.0)
+                _cool2 = store.cooldown_left(_cd_sec) if _cd_sec > 0 else 0.0
+                if _cool2 > 0:
+                    _cool_msg = f"刚看过一个，还要等 {int(_cool2)} 秒才能再看。"
+                    if not _placeholder.done():
+                        _placeholder.set_result(_cool_msg)
+                    if self._inflight.get(cache_key) is _placeholder:
+                        self._inflight.pop(cache_key, None)
+                    return _cool_msg, True, False
                 workdir = self._data_dir() / "tmp" / uuid.uuid4().hex
                 task: asyncio.Task = asyncio.create_task(
                     self._run_pipeline(ref, stream_id, workdir, ask, cfg, store)
                 )
-                self._inflight[ref.key] = task
+                self._inflight[cache_key] = task
                 try:
                     # 走完整流水线 = 这次真的看了，fresh=True
                     result = await task
@@ -657,13 +1082,14 @@ class SeePlugin(MaiBotPlugin):
                             _placeholder.set_exception(_exc)
                     raise
                 finally:
-                    self._inflight.pop(ref.key, None)
+                    if self._inflight.get(cache_key) is task:
+                        self._inflight.pop(cache_key, None)
         finally:
             # 排队等信号量时被取消也要清掉占位，否则后来者会永远 await 一个不会完成的 future
             if not _placeholder.done():
                 _placeholder.cancel()
-            if self._inflight.get(ref.key) is _placeholder:
-                self._inflight.pop(ref.key, None)
+            if self._inflight.get(cache_key) is _placeholder:
+                self._inflight.pop(cache_key, None)
 
     async def _run_pipeline(
         self,
@@ -778,6 +1204,25 @@ class SeePlugin(MaiBotPlugin):
             logger=self.ctx.logger,
         )
 
+        # 2026-12-31：把「字幕/转写到底有没有、从哪来、多少字」明确写进日志，别让主人猜。
+        try:
+            _src = str(getattr(transcript, "source", "none") or "none")
+            _tlines = len(getattr(transcript, "lines", None) or [])
+            _ttext = str(getattr(transcript, "text", "") or "")
+            _tnote = str(getattr(transcript, "note", "") or "")
+            if _src != "none" and _ttext.strip():
+                self.ctx.logger.info(
+                    "看视频：文字内容来源=%s，%d 行 / %d 字%s",
+                    _src, _tlines, len(_ttext), ("（" + _tnote + "）") if _tnote else "",
+                )
+            else:
+                self.ctx.logger.warning(
+                    "看视频：没有拿到字幕/转写（%s），只能看画面",
+                    _tnote or "没有字幕，也没有可用的音频流",
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
         # ②.5 取热门评论（补视频本身没有的信息）
         comments: list[str] = []
         if cfg.audio.fetch_comments and int(cfg.audio.comment_limit) > 0:
@@ -786,7 +1231,13 @@ class SeePlugin(MaiBotPlugin):
                 self._credential(),
                 limit=int(cfg.audio.comment_limit),
             )
-            self.ctx.logger.info("看视频：取到 %d 条评论", len(comments))
+            if comments:
+                self.ctx.logger.info("看视频：取到 %d 条评论", len(comments))
+            else:
+                _cerr = str(info.extra.get("comments_error") or "").strip()
+                self.ctx.logger.info(
+                    "看视频：取到 0 条评论%s", ("（接口：" + _cerr + "）") if _cerr else ""
+                )
 
         # ③ 抽帧：等间隔 + 自动放宽，覆盖全片
         #
@@ -865,9 +1316,10 @@ class SeePlugin(MaiBotPlugin):
             answer[:80].replace("\n", " "),
         )
         store.record(result.tokens_estimate)
+        cache_key = self._video_cache_key(ref, stream_id, cfg, ask)
         store.put(
             CachedResult(
-                key=ref.key,
+                key=cache_key,
                 title=info.title,
                 answer=answer,
                 style=str(cfg.answer.style),
@@ -876,8 +1328,6 @@ class SeePlugin(MaiBotPlugin):
                 tokens=result.tokens_estimate,
             )
         )
-        if stream_id:
-            store.put(CachedResult(key=ref.key + "@" + stream_id, answer=answer, created_at=time.time()))
         return answer
 
     # ---------------- 流水线零件 ----------------
@@ -1014,6 +1464,9 @@ class SeePlugin(MaiBotPlugin):
             out = workdir / f"{tag}_sheet_{start // SHEET_CELLS + 1:02d}.jpg"
             if FR.build_sheet([p for p, _ in chunk], out, cols=4):
                 sheets.append(out)
+            else:
+                # 2027-01-01（v0.8.5）：某一组拼图失败只退回这一组的原始帧，不能因为别的组成功就把这一组画面全丢掉。
+                sheets.extend(p for p, _ in chunk)
         return sheets or [p for p, _ in frames]
 
     async def _read_once(
@@ -1228,6 +1681,8 @@ class SeePlugin(MaiBotPlugin):
         Returns:
             str: 截断后的回答。
         """
+        # 2026-12-31（v0.6.2）：VLM/整理出来的评价若开头单独来一句「听完了/看完了」，轻摘掉再缓存/直发。
+        answer = _strip_report_opener(answer)
         limit = int(cfg.answer.max_chars)
         if limit <= 0:
             return answer
@@ -1236,6 +1691,136 @@ class SeePlugin(MaiBotPlugin):
             return answer
         cap = limit * (4 if style == "detailed" else 2)
         return answer[:cap] if len(answer) > cap else answer
+
+    @HookHandler(
+        "maisaka.replyer.after_response",
+        name="see_trim_report_opener",
+        description="刚用工具看完/听完的回复，开头若单独来一句「看完了/听完了」，轻轻摘掉",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.LATE,
+        error_policy=ErrorPolicy.SKIP,
+        timeout_ms=800,
+    )
+    async def trim_report_opener(self, **kwargs: Any) -> dict[str, Any]:
+        """2026-12-31（v0.6.1 现场）：提示词再怎么引导，模型仍可能先来一句「看完了」交作业。
+
+        不再往提示词里堆禁令，改在出站前做一件小事：只摘掉开头那个汇报词，
+        后面的评价原样保留。只对「刚调过 watch_video_link 的会话、第一份非空回复」生效，
+        摘一次就清标记，不会误伤后面正常聊天里的「看完了」。
+        """
+        try:
+            sid = str(kwargs.get("session_id") or kwargs.get("stream_id") or "")
+            pending = getattr(self, "_watch_reply_pending", None)
+            if not sid or not isinstance(pending, dict) or sid not in pending:
+                return {"action": "continue"}
+            ts = pending.get(sid)
+            if ts is None:
+                return {"action": "continue"}
+            if time.time() - float(ts) > WATCH_REPLY_TTL_SECONDS:
+                for k, v in list(pending.items()):
+                    if v == ts:
+                        pending.pop(k, None)
+                return {"action": "continue"}
+            response = str(kwargs.get("response") or "")
+            # 2026-12-31（v0.6.8）：空回复不消费标记；不以汇报词开头不改写、也不消费标记，
+            # 免得并发来的一条普通消息把真正的评价回复标记吃掉。
+            if not response.strip():
+                return {"action": "continue"}
+            cleaned = _strip_report_opener(response)
+            if not cleaned or cleaned == response:
+                return {"action": "continue"}
+            for k, v in list(pending.items()):
+                if v == ts:
+                    pending.pop(k, None)
+            self.ctx.logger.info(
+                "看视频：按需摘掉开头的汇报词（%d 字 → %d 字）", len(response), len(cleaned)
+            )
+            return {"action": "continue", "modified_kwargs": {**kwargs, "response": cleaned}}
+        except Exception as exc:  # noqa: BLE001
+            if "SHUTTING_DOWN" not in str(exc):
+                self.ctx.logger.warning("看视频：摘汇报词失败（忽略）%s", exc)
+            return {"action": "continue"}
+
+    @HookHandler(
+        "maisaka.replyer.after_response",
+        name="see_drop_stale_watch_ack_response",
+        description="后台评价已经发出后，中止 Replyer 还在补发的「收到，视频在看了/等我回来评价」进度话术",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.LATE,
+        error_policy=ErrorPolicy.SKIP,
+        timeout_ms=800,
+    )
+    async def drop_stale_watch_ack_on_response(self, **kwargs: Any) -> dict[str, Any]:
+        """2027-01-01（v0.8.3）：拦下看完之后才生成的「还在看」确认。
+
+        现场（13:37）：watch_video_link 软超时转后台，工具 note 说「可以 wait 或只回一句还在看」，
+        Planner 让 Replyer 回了「收到收到…视频在看了，等我一会儿回来评价！」。
+        Replyer 重生成花了 ~7 秒，后台 VLM 先看完并直发了评价（29~31 秒），
+        这句进度确认 31 秒才出站，变成「已经评价完却还在说视频在看了」。
+
+        处理分两层：
+          1) 这里（收到 Replyer 最终文本时）：若后台评价已开始直发，且这句只是进度确认，
+             直接 abort 并把原因交还 Planner（别补发，没别的说就 wait）；
+          2) 若 Replyer 完成时后台还没开始发，先记下这句；等真正出站前由
+             `drop_stale_watch_ack_on_send` 再核对一次——如果这中间后台评价开始发了，
+             就拦下它迟到的气泡。早于后台评价发出的确认照常放行（其他话可以先回）。
+        只认短句进度确认；正式评价、普通聊天、插件自己的后台评价气泡都不动。
+        """
+        try:
+            cfg = self._cfg()
+            if not getattr(getattr(cfg, "plugin", None), "enabled", True):
+                return {"action": "continue"}
+            response = str(kwargs.get("response") or "")
+            if not _looks_like_watch_progress_ack(response):
+                return {"action": "continue"}
+            sid = str(kwargs.get("session_id") or kwargs.get("stream_id") or "").strip()
+            if not sid:
+                return {"action": "continue"}
+            now = time.time()
+            sent_table = getattr(self, "_bg_review_sent_at", None)
+            if not isinstance(sent_table, dict):
+                sent_table = {}
+                self._bg_review_sent_at = sent_table
+            for k in [k for k, t in sent_table.items() if now - float(t or 0.0) > BG_ACK_STALE_SECONDS]:
+                sent_table.pop(k, None)
+            acks = getattr(self, "_watch_progress_acks", None)
+            if not isinstance(acks, dict):
+                acks = {}
+                self._watch_progress_acks = acks
+            for k in list(acks):
+                fresh = [e for e in acks.get(k, [])
+                         if isinstance(e, dict) and now - float(e.get("ts") or 0.0) <= BG_ACK_STALE_SECONDS]
+                if fresh:
+                    acks[k] = fresh
+                else:
+                    acks.pop(k, None)
+            sent_at = float(sent_table.get(sid) or 0.0)
+            if sent_at and now - sent_at <= BG_ACK_STALE_SECONDS:
+                self.ctx.logger.info(
+                    "看视频：后台评价已开始发出（%.1fs 前），中止迟到的进度确认（%d 字）",
+                    now - sent_at, len(response),
+                )
+                return {
+                    "action": "abort",
+                    "custom_result": {
+                        "reason": (
+                            "这条视频后台已经看完、评价刚发到聊天里了；"
+                            "「还在看/等我回来」这句进度话已经过时，别再补发。"
+                            "没有别的要补充就 wait；想接着说就直接针对评价内容正常聊。"
+                        ),
+                    },
+                }
+            norm = _progress_ack_norm(response)
+            if norm:
+                acks.setdefault(sid, []).append({"ts": now, "norm": norm, "remaining": norm})
+                self.ctx.logger.debug(
+                    "看视频：记下 Replyer 的进度确认（%d 字），若发出前后台已看完则拦下", len(response)
+                )
+            return {"action": "continue"}
+        except Exception as exc:  # noqa: BLE001
+            if "SHUTTING_DOWN" not in str(exc):
+                self.ctx.logger.warning("看视频：进度确认过时检查失败（忽略）%s", exc)
+            return {"action": "continue"}
 
     # ---------------- 钩子 ----------------
 
@@ -1267,9 +1852,8 @@ class SeePlugin(MaiBotPlugin):
         """
         try:
             cfg = self._cfg()
-            if not cfg.plugin.enabled or cfg.detect.trigger_mode == "off":
+            if not cfg.plugin.enabled:
                 return {"action": "continue"}
-
             message = kwargs.get("message")
             if not isinstance(message, dict):
                 return {"action": "continue"}
@@ -1278,6 +1862,25 @@ class SeePlugin(MaiBotPlugin):
 
             text = self._text_of(message)
             if not text:
+                return {"action": "continue"}
+            # 2026-12-31（v0.8.1）：无论自动直发开没开，视频链接消息都先记下消息 ID，
+            # 供工具路后台评价第一条引用原视频消息；解析失败不影响后面的自动直发判断。
+            try:
+                _vref_capture = LD.find_video(text)
+                if _vref_capture is not None:
+                    self._remember_video_link_message(
+                        kwargs, message, _vref_capture, directed=self._explicitly_addressed(message),
+                    )
+                elif self._explicitly_addressed(message):
+                    # 常见「先发卡片、再单独 @ 她一下」：后一条没有链接，但把同会话刚收到的卡片标成明确叫她看。
+                    self._mark_recent_links_addressed(kwargs, message)
+            except Exception:  # noqa: BLE001
+                pass
+
+            if cfg.detect.trigger_mode == "off":
+                return {"action": "continue"}
+            # 2026-12-31：自动直发兜底默认关——关着时不在后台抢发，交给 Bot 自己调 watch_video_link 工具
+            if not self._direct_send_enabled(cfg):
                 return {"action": "continue"}
 
             message_info = message.get("message_info") or {}
@@ -1377,6 +1980,7 @@ class SeePlugin(MaiBotPlugin):
             cfg: 配置。
         """
         ack_task: asyncio.Task | None = None
+        self._forget_sync_review_state(stream_id)
         if cfg.detect.ack_first:
             ack_task = asyncio.create_task(self._ack_later(stream_id, cfg))
         # ⚠️ 2026-12-03 现场：vlm 返回 175 字之后，日志里既没有「已发送」
@@ -1390,13 +1994,14 @@ class SeePlugin(MaiBotPlugin):
             # ⚠️ fresh=True 就发——含缓存命中重发（用户重新分享就是想再看）；
             # fresh=False = inflight 等待，先到的那个调用方负责发，这里不重复发。
             if fresh:
-                await self._speak(stream_id, answer)
+                sent = await self._speak(stream_id, answer)
                 # 记账给 inject_spoke_note：窗口内告诉她「评价已发出，别重调 watch」。
                 # 宿主把这条消息接进思考流有 ~20 秒滞后，不记她就会在滞后期间重看。
                 # 失败文案不算评价（没看成不写缓存，也不该拦着她重试）。
-                if (answer or "").strip() not in _FAILURE_TEXTS:
-                    self._spoke_at[stream_id] = time.time()
-                    self._prune_spoke()
+                if sent is not False and not _is_video_non_review(answer):
+                    self._mark_spoke(stream_id, "video", str(getattr(ref, "key", "") or ""))
+                elif sent is False:
+                    self.ctx.logger.warning("看视频：评价发送失败，不记「已说过」%s", ref.key)
             else:
                 self.ctx.logger.info("看视频：_handle 跳过发送（inflight 等待，%s）", ref.key)
         except Exception as exc:  # noqa: BLE001
@@ -1405,11 +2010,438 @@ class SeePlugin(MaiBotPlugin):
             if ack_task is not None and not ack_task.done():
                 ack_task.cancel()
 
+    # ---------------- 网易云音乐：读完歌词和评论区再评价 ----------------
+    # 2026-12-31：网易云单曲链接单独走一条路（不抽帧、不转写、不碰音频流）。
+    # 已下音乐插件的「自动解析」是 BLOCKING+normal，会在 after_process 里 abort，
+    # 把后面的 OBSERVE 钩子全跳过；所以这条钩子必须是 BLOCKING + EARLY，
+    # 赶在它前面只做「认链接 + create_task」，0 网络等待。
+
+    @HookHandler(
+        "chat.receive.after_process",
+        name="see_music_link_watcher",
+        description="认出聊天里的网易云音乐链接，读完歌词和评论区再回话",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.EARLY,
+        timeout_ms=1000,
+        error_policy=ErrorPolicy.SKIP,
+    )
+    @staticmethod
+    def _message_user_id(message: Any) -> str:
+        """取发消息人的 QQ 号（拿不到返回空串）。"""
+        try:
+            if not isinstance(message, dict):
+                return ""
+            info = message.get("message_info") or {}
+            ui = info.get("user_info") or {}
+            if isinstance(ui, dict):
+                return str(ui.get("user_id") or "").strip()
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+    def _music_cache_key(self, ref: Any, stream_id: str, cfg: SeeConfig, ask: str) -> str:
+        """音乐缓存键：会话 + 回答口味（style / max_chars / persona_voice）+ 本轮具体要求。
+
+        2026-12-31 修：原来键只有 ref.key 和 ref.key@会话，换档位/换问法/换会话
+        都会命中旧评价；而且每次还写全局 ref.key，跨会话互相污染。
+        ask 做哈希避免键过长。
+        """
+        base = ref.key + ("@" + str(stream_id) if stream_id else "")
+        ans = getattr(cfg, "answer", None)
+        sig = "|".join([
+            str(getattr(ans, "style", "")),
+            str(getattr(ans, "max_chars", "")),
+            "1" if bool(getattr(ans, "persona_voice", False)) else "0",
+            "1" if bool(getattr(ans, "lyrics_audio_enabled", False)) else "0",
+            " ".join(str(ask or "").split()),
+        ])
+        digest = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:12]
+        return base + "#" + digest
+
+    async def on_music_message(self, **kwargs: Any) -> dict[str, Any]:
+        """认出网易云链接就起后台任务，立刻放行。
+
+        ⚠️ 不返回 modified_kwargs / abort：音乐插件的卡还要照常发。
+        """
+        try:
+            cfg = self._cfg()
+            if not cfg.plugin.enabled or cfg.detect.trigger_mode == "off":
+                return {"action": "continue"}
+            # 2026-12-31：自动直发兜底默认关——关着时不在后台抢发，交给 Bot 自己调 watch_video_link 工具
+            if not self._direct_send_enabled(cfg):
+                return {"action": "continue"}
+            message = kwargs.get("message")
+            if not isinstance(message, dict) or message.get("is_notify"):
+                return {"action": "continue"}
+            text = self._text_of(message)
+            if not text:
+                return {"action": "continue"}
+
+            message_info = message.get("message_info") or {}
+            is_group = bool(message_info.get("group_info"))
+            stream_key = str(
+                message.get("stream_id")
+                or message.get("session_id")
+                or kwargs.get("stream_id")
+                or ""
+            )
+            mref = MU.find_music(text)
+            if mref is None:
+                if not is_group or not stream_key or stream_key not in self._music_pending:
+                    return {"action": "continue"}
+                if not self._addressed(text, message, is_group, cfg):
+                    return {"action": "continue"}
+                _sc = self._store
+                if _sc is not None:
+                    _lc = _sc.cooldown_left(float(cfg.detect.cooldown_seconds))
+                    if _lc > 0:
+                        self.ctx.logger.info("听歌：冷却中(%ds)链接暂不认领", int(_lc))
+                        return {"action": "continue"}
+                claimed = self._music_pending.get(stream_key)
+                if claimed is None:
+                    return {"action": "continue"}
+                saved_ref, saved_at = claimed[0], claimed[1]
+                saved_by = str(claimed[2] if len(claimed) > 2 else "")
+                if time.time() - float(saved_at) > 60.0:
+                    self._music_pending.pop(stream_key, None)
+                    self.ctx.logger.info("听歌：网易云链接过期丢弃 %s", saved_ref.key)
+                    return {"action": "continue"}
+                cur_sender = self._message_user_id(message)
+                if saved_by and cur_sender and saved_by != cur_sender:
+                    # 2026-12-31 修：A 发的歌只等 A 来 @。B 来 @ 不能替 A 认领、
+                    # 也不能把 A 存的链接吃掉（留在槽里等 A 自己来）。
+                    self.ctx.logger.info(
+                        "听歌：链接是别人先存的，不替认领 %s（saved_by=%s cur=%s）",
+                        saved_ref.key, saved_by[-4:], cur_sender[-4:],
+                    )
+                    return {"action": "continue"}
+                self._music_pending.pop(stream_key, None)
+                self.ctx.logger.info("听歌：认领之前的网易云链接 %s", saved_ref.key)
+                mref = saved_ref
+            else:
+                addressed = self._addressed(text, message, is_group, cfg)
+                if not addressed and self._has_at_segment(message):
+                    self.ctx.logger.info(
+                        "听歌：%s 有 at 段但没匹配到 bot，按「可能叫我」处理", mref.key
+                    )
+                    addressed = True
+                if not addressed:
+                    if stream_key:
+                        now_ts = time.time()
+                        stale = [
+                            k for k, v in self._music_pending.items()
+                            if now_ts - float(v[1]) > 300.0
+                        ]
+                        for k in stale:
+                            self._music_pending.pop(k, None)
+                        sender_id = self._message_user_id(message)
+                        self._music_pending[stream_key] = (mref, now_ts, sender_id)
+                        self.ctx.logger.info("听歌：网易云链接先存着等 @ %s", mref.key)
+                    return {"action": "continue"}
+
+            stream_id = str(
+                message.get("stream_id")
+                or message.get("session_id")
+                or kwargs.get("stream_id")
+                or ""
+            )
+            if not stream_id:
+                return {"action": "continue"}
+            store = self._store
+            if store is not None:
+                left = store.cooldown_left(float(cfg.detect.cooldown_seconds))
+                if left > 0:
+                    return {"action": "continue"}
+            self._spawn(self._handle_music(mref, stream_id, cfg))
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.warning("听歌：钩子异常（已忽略）%s", exc)
+        return {"action": "continue"}
+
+    async def _handle_music(self, ref: Any, stream_id: str, cfg: SeeConfig) -> None:
+        """后台任务：听歌 → 发评价（失败文案也照常发，只是不写缓存/不记账）。"""
+        self._forget_sync_review_state(stream_id)
+        self.ctx.logger.info("听歌：_handle 开始 %s → %s", ref.key, stream_id[:12])
+        try:
+            answer, fresh, _fc = await self.watch_music(ref, stream_id)
+            self.ctx.logger.info(
+                "听歌：_handle 拿到结果 %s（%d 字，fresh=%s）", ref.key, len(answer or ""), fresh
+            )
+            if fresh:
+                sent = await self._speak(stream_id, answer)
+                if sent is not False and not _is_music_failure(answer):
+                    self._mark_spoke(stream_id, "music", str(getattr(ref, "key", "") or ""))
+                elif sent is False:
+                    self.ctx.logger.warning("听歌：评价发送失败，不记「已说过」%s", ref.key)
+            else:
+                self.ctx.logger.info("听歌：_handle 跳过发送（inflight 等待，%s）", ref.key)
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.error("听歌：_handle 异常 %s %s", ref.key, exc)
+
+    async def watch_music(
+        self, ref: Any, stream_id: str, *, ask: str = ""
+    ) -> tuple[str, bool, bool]:
+        """听完一首歌（元信息 + 歌词 + 热评 → 评价）。
+
+        Returns:
+            tuple[str, bool, bool]:（要说的话, fresh, from_cache），语义同 watch()。
+        """
+        cfg = self._cfg()
+        store = self._store
+        if store is None:
+            return "我这会儿听不了…", True, False
+        cache_key = self._music_cache_key(ref, stream_id, cfg, ask)
+        cached = store.get(cache_key, cfg.budget.cache_ttl_hours)
+        if cached is not None and cached.answer:
+            self.ctx.logger.info("听歌：缓存命中 %s（直接发缓存结果）", ref.key)
+            return cached.answer, True, True
+
+        existing = self._inflight.get(cache_key)
+        if existing is not None and not existing.done():
+            self.ctx.logger.info("听歌：%s 正在处理中，等它", ref.key)
+            try:
+                answer = await asyncio.shield(existing)
+                return answer, False, False
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 2026-12-31 修：听歌只听 token 额度，不占视频名额；文案也不再说「看了几个视频」
+        reason = store.check_music_budget(cfg.budget.daily_token_budget)
+        if reason:
+            return reason, True, False
+
+        _placeholder = asyncio.get_event_loop().create_future()
+        self._inflight[cache_key] = _placeholder
+        try:
+            async with self._semaphore:
+                _c2 = store.get(cache_key, cfg.budget.cache_ttl_hours) if store else None
+                if _c2 is not None and _c2.answer:
+                    if not _placeholder.done():
+                        _placeholder.set_result(_c2.answer)
+                    self._inflight.pop(cache_key, None)
+                    return _c2.answer, False, True
+                # 2027-01-01（v0.8.5）：拿到闸门后复查 token 额度，别让入闸前读到旧计数、排队后照样超支。
+                _reason2 = store.check_music_budget(cfg.budget.daily_token_budget)
+                if _reason2:
+                    if not _placeholder.done():
+                        _placeholder.set_result(_reason2)
+                    if self._inflight.get(cache_key) is _placeholder:
+                        self._inflight.pop(cache_key, None)
+                    return _reason2, True, False
+                _det_cd = getattr(cfg, "detect", None)
+                _cd_sec = float(getattr(_det_cd, "cooldown_seconds", 0.0) or 0.0)
+                _cool2 = store.cooldown_left(_cd_sec) if _cd_sec > 0 else 0.0
+                if _cool2 > 0:
+                    _cool_msg = f"刚看过/听过一个，还要等 {int(_cool2)} 秒才能再试。"
+                    if not _placeholder.done():
+                        _placeholder.set_result(_cool_msg)
+                    if self._inflight.get(cache_key) is _placeholder:
+                        self._inflight.pop(cache_key, None)
+                    return _cool_msg, True, False
+                task: asyncio.Task = asyncio.create_task(
+                    self._run_music_pipeline(ref, stream_id, ask, cfg, store)
+                )
+                self._inflight[cache_key] = task
+                try:
+                    result = await task
+                    if not _placeholder.done():
+                        _placeholder.set_result(result)
+                    return result, True, False
+                except BaseException as _exc:
+                    if not _placeholder.done():
+                        if isinstance(_exc, asyncio.CancelledError):
+                            _placeholder.cancel()
+                        else:
+                            _placeholder.set_exception(_exc)
+                    raise
+                finally:
+                    if self._inflight.get(cache_key) is task:
+                        self._inflight.pop(cache_key, None)
+        finally:
+            if not _placeholder.done():
+                _placeholder.cancel()
+            if self._inflight.get(cache_key) is _placeholder:
+                self._inflight.pop(cache_key, None)
+
+    async def _run_music_pipeline(
+        self, ref: Any, stream_id: str, ask: str, cfg: SeeConfig, store: Store
+    ) -> str:
+        """把网易云解析/模型异常翻成人话，返回纯文本。"""
+        try:
+            return await self._music_pipeline(ref, stream_id, ask, cfg, store)
+        except MU.MusicError as exc:
+            self.ctx.logger.warning("听歌：解析失败 %s %s", ref.key, exc)
+            store.record_failure()
+            return "这首歌我打不开…"
+        except VS.VisionError as exc:
+            self.ctx.logger.warning("听歌：模型调用失败 %s %s", ref.key, exc)
+            store.record_failure()
+            return "这首歌我没听成…"
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.error(
+                "听歌：未预期错误 %s %s\n%s", ref.key, exc, traceback.format_exc()
+            )
+            store.record_failure()
+            return "这首歌我没听成…"
+
+    async def _music_pipeline(
+        self, ref: Any, stream_id: str, ask: str, cfg: SeeConfig, store: Store
+    ) -> str:
+        """网易云：抓歌曲信息/歌词/热评 →（纯音乐/无歌词时）音轨声学分析+频谱图 → 调模型写听后评价 → 写缓存。"""
+        comment_limit = int(cfg.audio.comment_limit) if cfg.audio.fetch_comments else 0
+        info = await MU.resolve_music(
+            ref, comment_limit=comment_limit, logger=self.ctx.logger
+        )
+        temp_dir = ""
+        spec_path = ""
+        # 2026-12-31 修：纯音乐/歌词失败时音轨分析没成或没 ffmpeg → degraded=True。
+        # 降级出的纯文字评价不写缓存（否则 24h 内再发同一首一直复用降级版，不再重试音轨）。
+        degraded = False
+        # 2026-12-31 新增「有歌词也听音轨」：
+        # 有歌词的歌只有在该开关打开时才额外分析音轨；分析失败时静默退回纯歌词评价并照常写缓存
+        #（歌词还在，不必每次重试音轨）。纯音乐/无歌词/歌词失败的旧逻辑不变：没听成音轨仍不写缓存。
+        lyrics_ok = (not info.instrumental) and info.lyrics_state == "ok"
+        lyrics_audio_on = bool(getattr(getattr(cfg, "answer", None), "lyrics_audio_enabled", False))
+        need_audio = info.instrumental or info.lyrics_state == "failed" or (lyrics_ok and lyrics_audio_on)
+        try:
+            # 2026-12-31 融合版：纯音乐 / 平台无歌词 / 歌词接口失败（以及打开开关时的有歌词歌）时，试着自己听音轨：
+            # 下载公开外链音轨 → 本地声学特征（numpy/scipy）+ 对数频谱图 → 一起喂给 vlm。
+            # 任何一步失败都只降级回纯文字评价，不挡主流程。
+            if need_audio:
+                ffmpeg = str(getattr(self, "_ffmpeg", "") or "")
+                if ffmpeg:
+                    try:
+                        temp_dir = tempfile.mkdtemp(prefix="see-music-")
+                        audio_path = str(Path(temp_dir) / "track.bin")
+                        await MU.download_audio(info.song_id, audio_path, logger=self.ctx.logger)
+                        jpg_path = str(Path(temp_dir) / "spectrogram.jpg")
+                        feat, report, spec_path = await asyncio.to_thread(
+                            AC.analyze_audio_file, audio_path, ffmpeg, jpg_path
+                        )
+                        info.acoustic_text = report
+                        info.spectrogram = bool(spec_path)
+                        self.ctx.logger.info(
+                            "听歌：%s 音轨分析完成 时长=%.0fs BPM≈%.0f 调性=%s 频谱图=%s",
+                            ref.key, float(feat.get("duration") or 0.0), float(feat.get("bpm") or 0.0),
+                            str(feat.get("key_text") or "-"), "有" if spec_path else "无",
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        spec_path = ""
+                        info.acoustic_text = ""
+                        info.spectrogram = False
+                        if lyrics_ok:
+                            self.ctx.logger.warning(
+                                "听歌：%s 有歌词但音轨分析失败，退回纯歌词评价（照常写缓存）：%s", ref.key, exc
+                            )
+                        else:
+                            degraded = True
+                            self.ctx.logger.warning(
+                                "听歌：%s 音轨分析失败，退回纯文字评价（不写缓存，下次还会重试）：%s", ref.key, exc
+                            )
+                    if not info.acoustic_text and not lyrics_ok:
+                        degraded = True
+                else:
+                    if lyrics_ok:
+                        self.ctx.logger.warning(
+                            "听歌：%s 有歌词但没 ffmpeg，跳过音轨分析（仍按歌词评价，照常写缓存）", ref.key
+                        )
+                    else:
+                        degraded = True
+                        self.ctx.logger.warning(
+                            "听歌：%s 是纯音乐/无歌词但没有 ffmpeg，跳过音轨分析（不写缓存）", ref.key
+                        )
+            prompt = MU.build_review_prompt(
+                info,
+                style=str(cfg.answer.style),
+                max_chars=int(cfg.answer.max_chars),
+                persona_voice=bool(cfg.answer.persona_voice),
+                ask=ask,
+            )
+            system_text = await self._persona_system() if cfg.answer.persona_voice else ""
+            frame_paths = [spec_path] if spec_path else []
+            self.ctx.logger.info(
+                "听歌：%s 《%s》- %s，歌词 %d 字(%s)，评论 %d 条，音轨分析=%s，频谱图=%d 张，调 %s",
+                ref.key, info.name, info.artist_text, len(info.lyrics), info.lyrics_state,
+                len(info.comments), "有" if info.acoustic_text else "无", len(frame_paths),
+                str(cfg.asr.task_name),
+            )
+            result = await VS.describe(
+                self.ctx,
+                frame_paths,
+                prompt=prompt,
+                task_name=str(cfg.asr.task_name),
+                model_name=str(cfg.asr.model_name),
+                max_output_tokens=int(cfg.asr.max_output_tokens),
+                temperature=float(cfg.asr.temperature),
+                system=system_text,
+            )
+            answer = self._cap(str(result.text or "").strip(), cfg)
+            if not answer:
+                raise VS.VisionError("模型没有返回正文")
+            self.ctx.logger.info(
+                "听歌：%s 模型返回 %d 字（约 %d token）：%s",
+                ref.key, len(answer), result.tokens_estimate, answer[:80].replace("\n", " "),
+            )
+            # 2026-12-31 修：听歌不计视频名额、不占视频每日上限
+            store.record(result.tokens_estimate, count_video=False)
+            if degraded:
+                self.ctx.logger.info("听歌：%s 这次是降级版（没听成音轨），不写缓存", ref.key)
+                return answer
+            cache_key = self._music_cache_key(ref, stream_id, cfg, ask)
+            store.put(
+                CachedResult(
+                    key=cache_key,
+                    title=info.name,
+                    answer=answer,
+                    style=str(cfg.answer.style),
+                    source="netease_music",
+                    frames=len(frame_paths),
+                    tokens=result.tokens_estimate,
+                )
+            )
+            return answer
+        finally:
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def _mark_spoke(self, stream_id: str, kind: str, ref_key: str = "") -> None:
+        """记录「视频/歌曲评价刚发出」+ 类型、对象（v0.8.5 增加 ref_key），供 inject_spoke_note 判断。"""
+        if not stream_id:
+            return
+        self._spoke_at[stream_id] = time.time()
+        kinds = getattr(self, "_spoke_kind", None)
+        if not isinstance(kinds, dict):
+            kinds = {}
+            self._spoke_kind = kinds
+        kinds[stream_id] = "music" if str(kind or "").lower() == "music" else "video"
+        refs = getattr(self, "_spoke_ref", None)
+        if not isinstance(refs, dict):
+            refs = {}
+            self._spoke_ref = refs
+        refs[stream_id] = str(ref_key or "").strip()
+        self._prune_spoke()
+
     def _prune_spoke(self) -> None:
         """清掉窗口外的记账，防止 dict 无限长。"""
         cutoff = time.time() - SPOKE_SUPPRESS_SECONDS
-        for sid in [s for s, t in self._spoke_at.items() if t < cutoff]:
+        drop = [s for s, t in self._spoke_at.items() if t < cutoff]
+        for sid in drop:
             self._spoke_at.pop(sid, None)
+        kinds = getattr(self, "_spoke_kind", None)
+        if isinstance(kinds, dict):
+            for sid in drop:
+                kinds.pop(sid, None)
+            for sid in list(kinds):
+                if sid not in self._spoke_at:
+                    kinds.pop(sid, None)
+        refs = getattr(self, "_spoke_ref", None)
+        if isinstance(refs, dict):
+            for sid in list(refs):
+                if sid not in self._spoke_at:
+                    refs.pop(sid, None)
 
     async def _ack_later(self, stream_id: str, cfg: SeeConfig) -> None:
         """延迟一会儿再发「在看」，快的视频就不刷屏了。
@@ -1556,6 +2588,199 @@ class SeePlugin(MaiBotPlugin):
         # 拿不到宿主函数时退回宽松判断：@ 了谁就算（宁可多看一个）
         return True
 
+    def _explicitly_addressed(self, message: Any) -> bool:
+        """2027-01-01（v0.8.6）：这条群消息有没有**真的 @ 鲸鲸**（私聊一律算找她）。
+
+        只用于判断视频分享要不要催着看：B站标题里出现「大肥鱼」等昵称时，宿主可能记为
+        「提及消息」并起一轮 Planner，但消息本身没有 @ 段。这里严格认结构化 @ 对象，
+        不把标题文字、@ 别人的消息算成专门找她；拿不到宿主身份函数时宁可不催（返回 False）。
+        """
+        try:
+            if not isinstance(message, dict):
+                return False
+            info = message.get("message_info") or {}
+            if not bool(info.get("group_info")):
+                return True
+            platform = str(message.get("platform") or "")
+            raw = message.get("raw_message") or {}
+            comps: list[Any] = []
+            if isinstance(raw, dict):
+                comps = list(raw.get("components") or [])
+            elif isinstance(raw, list):
+                comps = list(raw)
+            targets: list[str] = []
+            for comp in comps:
+                if isinstance(comp, dict):
+                    ctype = str(comp.get("type") or comp.get("component_type") or "")
+                    if "at" not in ctype.lower():
+                        continue
+                    data = comp.get("data") if isinstance(comp.get("data"), dict) else comp
+                    target = str(
+                        data.get("target_user_id") or data.get("qq")
+                        or data.get("user_id") or comp.get("target_user_id") or ""
+                    ).strip()
+                else:
+                    if "at" not in type(comp).__name__.lower():
+                        continue
+                    target = str(getattr(comp, "target_user_id", "") or "").strip()
+                if target:
+                    targets.append(target)
+            if not targets:
+                return False
+            if _HOST_IS_BOT_SELF is not None and platform:
+                for target in targets:
+                    try:
+                        if _HOST_IS_BOT_SELF(platform, target):
+                            return True
+                    except Exception:  # noqa: BLE001
+                        continue
+                return False
+            if _HOST_BOT_ACCOUNTS is not None and platform:
+                try:
+                    accounts = {str(x) for x in (_HOST_BOT_ACCOUNTS(platform) or set())}
+                    if accounts & set(targets):
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
+        except Exception:  # noqa: BLE001
+            return False
+
+    # ---------------- Planner 注入：有未看的视频链接时必须先看再回（工具路） ----------------
+
+    @HookHandler(
+        "maisaka.planner.before_request",
+        name="see_require_video_watch",
+        description="工具路下本轮有新视频链接/卡片还没看过时，提醒 Planner 别凭标题/封面装看过；想聊视频先看，其他消息可以先回",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.LATE,
+        error_policy=ErrorPolicy.SKIP,
+        timeout_ms=1000,
+    )
+    async def require_video_watch_note(self, **kwargs: Any) -> dict[str, Any]:
+        """2026-12-31（v0.8.2）：专门发来视频卡片/链接时，不让 Planner 凭标题/封面直接接梗。
+
+        现场（2027-01-01 13:23）：主人发了 B站小程序视频卡片（标题+封面描述），
+        Planner 觉得标题已说明梗，直接 reply「原来如此…」没调 watch_video_link；
+        实际视频内容并未看过。这里在工具路（direct_send_enabled=false）下，
+        只检查「最近一条自己发言之后」的真人消息：若其中有 B站/抖音视频链接/卡片且
+        本轮还没调过 watch_video_link，就注入【这条视频还没真的看】提醒。
+        已调过 watch_video_link（工具历史在），或自己已经回过（self 消息把边界推后），不再注入；
+        自动直发打开或插件关闭时不影响。
+
+        2027-01-01（v0.8.3）：提醒改为「想聊这条视频的内容/评价它才必须先看；其他消息可以先回，
+        不用等视频，也可以先应一句在看了」。现场 13:37 工具软超时转后台后 Planner 的进度确认
+        比后台评价晚到，由 replyer.after_response + send_service.before_send 两个钩子拦住过时确认，
+        不再靠限制 Planner 先回别的消息来避免冲突。
+        """
+        try:
+            cfg = self._cfg()
+            if not cfg.plugin.enabled:
+                return {"action": "continue"}
+            if self._direct_send_enabled(cfg):
+                # 自动直发开启时由后台 watcher 处理，不需要强制 Planner 调工具（避免两边同时跑）
+                return {"action": "continue"}
+            items = kwargs.get("items")
+            if not isinstance(items, list):
+                items = kwargs.get("messages")
+            if not isinstance(items, list):
+                return {"action": "continue"}
+
+            # 只看最近一条「她自己说的话」之后的新进展；已回过就把之前的视频链接边界推后
+            last_self = -1
+            for idx, item in enumerate(items):
+                if not isinstance(item, dict):
+                    continue
+                if item.get("item_type") not in (None, "UserMessageItem"):
+                    continue
+                t = _item_text(item)
+                if "<message " in t and 'is_self_message="true"' in t:
+                    last_self = idx
+            scan = items[last_self + 1:] if last_self >= 0 else items[-12:]
+
+            pending_ref = None
+            pending_directed = True
+            _sid = str(kwargs.get("session_id") or kwargs.get("stream_id") or "")
+            for item in scan:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("item_type") == "FunctionCallItem":
+                    tc = item.get("tool_call") or {}
+                    if str(tc.get("func_name") or "") == "watch_video_link":
+                        # 只有调用的确实还是眼前这条待看视频才算看过；调了旧的/别的视频不能替新视频销账。
+                        _args = tc.get("args") or {}
+                        _called_ref = LD.find_video(str(_args.get("url") or "")) if isinstance(_args, dict) else None
+                        if (pending_ref is not None and _called_ref is not None
+                                and _called_ref.key == pending_ref.key):
+                            pending_ref = None
+                    continue
+                if item.get("item_type") not in (None, "UserMessageItem"):
+                    continue
+                t = _item_text(item)
+                if not t or "<message " not in t or 'is_self_message="true"' in t:
+                    continue
+                ref = LD.find_video(t)
+                if ref is not None:
+                    pending_ref = ref
+                    # v0.8.6：没有真的 @ 她的群分享只给「感兴趣再看」的软提醒；无记录按明确叫她处理（兼容旧行为）。
+                    _dir = self._video_link_directed(_sid, ref.key) if _sid else None
+                    pending_directed = True if _dir is None else bool(_dir)
+            if pending_ref is None:
+                return {"action": "continue"}
+
+            _quote_on = bool(getattr(getattr(cfg, "answer", None), "quote_video_reply", True))
+            if pending_directed:
+                header = PLANNER_VIDEO_REQUIRED_HEADER
+                text = (
+                    header + "\n"
+                    "- 本轮新消息里有一条 B站/抖音视频链接或视频卡片，你还没真的看它。"
+                    "标题、封面、播放数据、卡片简介只是识别信息，**不是视频内容**；"
+                    "别凭标题猜里面讲了什么，也别直接回「原来如此」「懂了」装作看过。\n"
+                    "- 想聊这条视频里讲了什么、要评价它，先调 `watch_video_link` 真正看一遍，"
+                    "拿到结果后再根据结果说；回别的消息可以先回，不用等视频，"
+                    "也可以先应一句「收到，在看了」或先 wait。\n"
+                    "- 长视频/慢视频会转后台继续看，看完后的评价会自动"
+                    + ("引用原视频发出来，" if _quote_on else "发出来，")
+                    + "不用重复调工具、不用自己补写；后台评价已经发出后，"
+                    "别再说「还在看」「等我回来评价」这种过时的话。\n"
+                    "- 不禁你回应的口吻和长短。"
+                )
+            else:
+                header = PLANNER_VIDEO_OPTIONAL_HEADER
+                text = (
+                    header + "\n"
+                    "- 这条视频是群里有人分享的，没有明确 @ 你，不是专门发给你的；"
+                    "不用每次分享都看或都接。\n"
+                    "- 不感兴趣就照常聊别的或 wait，不用觉得非看不可，也不用为没看道歉。\n"
+                    "- 如果标题或话题让你真的感兴趣、想参与聊它，再去调 `watch_video_link` "
+                    "真正看一遍；看了就按视频内容自然聊，没看之前别凭标题、封面或简介接梗，"
+                    "也别回「原来如此」「懂了」装作看过。\n"
+                    "- 决定看以后，长视频/慢视频会自动转后台，看完的评价会自动"
+                    + ("引用原视频发出来，" if _quote_on else "发出来，")
+                    + "不用重复调工具；评价已发出后别再说「还在看」「等我回来评价」。\n"
+                    "- 看或不看都由你的兴趣决定，口吻和长短也随你。"
+                )
+            cleaned = [
+                item for item in items
+                if not (isinstance(item, dict) and item.get("item_type") == "SystemMessageItem"
+                        and (PLANNER_VIDEO_REQUIRED_HEADER in _item_text(item)
+                             or PLANNER_VIDEO_OPTIONAL_HEADER in _item_text(item)))
+            ]
+            cleaned.append(_make_system_item(text))
+            if pending_directed:
+                self.ctx.logger.debug(
+                    "看视频：本轮有未看的视频链接 %s，已注入 Planner「别凭标题装看过、其他消息可先回」说明", pending_ref.key
+                )
+            else:
+                self.ctx.logger.debug(
+                    "看视频：%s 是群里没 @ 她的分享，只注入「感兴趣再看、不看也行」软提醒", pending_ref.key
+                )
+            return {"action": "continue", "modified_kwargs": {**kwargs, "items": cleaned}}
+        except Exception as exc:  # noqa: BLE001
+            if "SHUTTING_DOWN" not in str(exc):
+                self.ctx.logger.warning("看视频：未看视频提醒注入失败（本轮跳过）%s", exc)
+            return {"action": "continue"}
+
     # ---------------- Planner 注入：别接纯链接消息 ----------------
 
     @HookHandler(
@@ -1585,6 +2810,19 @@ class SeePlugin(MaiBotPlugin):
         """
         try:
             cfg = self._cfg()
+            if (not getattr(getattr(cfg, "plugin", None), "enabled", True)
+                    or str(getattr(getattr(cfg, "detect", None), "trigger_mode", "mention_or_private")) == "off"):
+                sid = str(kwargs.get("session_id") or kwargs.get("stream_id") or "")
+                if sid:
+                    self._bare_suppress.pop(sid, None)
+                return {"action": "continue"}
+            # 2026-12-31：自动直发兜底关着时没有「后台直发」可等，禁止抑制 Planner 回复；
+            # 否则 Planner 被喊 wait、插件又没直发，两边都不说话。
+            if not self._direct_send_enabled(cfg):
+                sid = str(kwargs.get("session_id") or kwargs.get("stream_id") or "")
+                if sid:
+                    self._bare_suppress.pop(sid, None)
+                return {"action": "continue"}
             if not bool(getattr(cfg.detect, "suppress_bare_link_reply", True)):
                 return {"action": "continue"}
 
@@ -1661,6 +2899,21 @@ class SeePlugin(MaiBotPlugin):
                     self._bare_suppress.pop(sid, None)
                 return {"action": "continue"}
 
+            # 2027-01-01（v0.8.5）：只有 watcher 真的会接手这条链接时才让 Planner 等。
+            # 冷却中没人看；群聊未 @ 时只躺在 _pending 等认领，也没人看——这两种情况抑制回复会造成两边都不说话。
+            if sid and isinstance(getattr(self, "_pending", None), dict) and sid in self._pending:
+                self._bare_suppress.pop(sid, None)
+                return {"action": "continue"}
+            _store = getattr(self, "_store", None)
+            if _store is not None:
+                try:
+                    if _store.cooldown_left(float(cfg.detect.cooldown_seconds)) > 0:
+                        if sid:
+                            self._bare_suppress.pop(sid, None)
+                        return {"action": "continue"}
+                except Exception:  # noqa: BLE001
+                    pass
+
             if sid:
                 now = time.time()
                 stale = [
@@ -1684,7 +2937,8 @@ class SeePlugin(MaiBotPlugin):
             )
             cleaned = [
                 item for item in items
-                if not (isinstance(item, dict) and PLANNER_HEADER in _item_text(item))
+                if not (isinstance(item, dict) and item.get("item_type") == "SystemMessageItem"
+                        and PLANNER_HEADER in _item_text(item))
             ]
             cleaned.append(_make_system_item(text))
             self.ctx.logger.debug("看视频：已注入 Planner「别接裸链接」说明")
@@ -1723,28 +2977,83 @@ class SeePlugin(MaiBotPlugin):
             age = time.time() - self._spoke_at[sid]
             if age > SPOKE_SUPPRESS_SECONDS:
                 self._spoke_at.pop(sid, None)
+                _k = getattr(self, "_spoke_kind", None)
+                if isinstance(_k, dict):
+                    _k.pop(sid, None)
                 return {"action": "continue"}
 
             items = kwargs.get("items")
             if not isinstance(items, list):
                 return {"action": "continue"}
 
-            text = (
-                SPOKE_HEADER + "\n"
-                f"- 这个视频我刚刚看完，评价**已经发到聊天里了**（约 {round(age)} 秒前）。\n"
-                "- 上下文里那条消息可能慢半拍才显示——**就算还没看到它，"
-                "也不要调 watch_video_link / watch_video / parse_bilibili_video**，"
-                "再调只会拿到一模一样的缓存结果，白等几十秒。\n"
-                "- 直接接着我的评价说话，或者回应他后面的消息。"
-            )
+            # 2027-01-01（v0.8.5）：刚评价完 A，同会话 3 分钟内又发来另一条视频/音乐 B。
+            # 旧的「已经看完 A，别重调 watch」不能压到 B 上，否则新视频会被劝退不看了。
+            # 只忽略「评价之后新出现的媒体消息」；宿主上下文滞后时带进来的原链接时间早于评价，仍照常抑制重看。
+            _spoke_ref = ""
+            _refs = getattr(self, "_spoke_ref", None)
+            if isinstance(_refs, dict):
+                _spoke_ref = str(_refs.get(sid) or "").strip()
+            if _spoke_ref:
+                _last_self = -1
+                for _idx, _it in enumerate(items):
+                    if not isinstance(_it, dict) or _it.get("item_type") not in (None, "UserMessageItem"):
+                        continue
+                    _t = _item_text(_it)
+                    if "<message " in _t and 'is_self_message="true"' in _t:
+                        _last_self = _idx
+                _scan = items[_last_self + 1:] if _last_self >= 0 else items[-12:]
+                for _it in _scan:
+                    if not isinstance(_it, dict) or _it.get("item_type") not in (None, "UserMessageItem"):
+                        continue
+                    _t = _item_text(_it)
+                    if not _t or "<message " not in _t or 'is_self_message="true"' in _t:
+                        continue
+                    _ts = _item_ts(_it)
+                    if _ts is not None and _ts <= float(self._spoke_at.get(sid) or 0.0):
+                        continue
+                    _vr = LD.find_video(_t)
+                    _mr = MU.find_music(_t) if _vr is None else None
+                    _new_ref = str(getattr(_vr or _mr, "key", "") or "")
+                    if _new_ref:
+                        self.ctx.logger.info(
+                            "看视频：评价后又有新媒体消息 %s（上一条 %s），不套用旧的「别重看」提示",
+                            _new_ref, _spoke_ref[:32],
+                        )
+                        return {"action": "continue"}
+
+            _kind = "video"
+            _km = getattr(self, "_spoke_kind", None)
+            if isinstance(_km, dict) and str(_km.get(sid) or "").lower() == "music":
+                _kind = "music"
+            if _kind == "music":
+                text = (
+                    SPOKE_HEADER_MUSIC + "\n"
+                    f"- 这首歌我刚刚听完，评价**已经发到聊天里了**（约 {round(age)} 秒前）。\n"
+                    "- 上下文里那条消息可能慢半拍才显示——**就算还没看到它，"
+                    "也不要调 watch_music_link / watch_video_link 重听一遍**，"
+                    "再调只会拿到一模一样的缓存结果，白等几十秒。\n"
+                    "- 直接接着我的评价说话，或者回应他后面的消息。"
+                )
+            else:
+                text = (
+                    SPOKE_HEADER + "\n"
+                    f"- 这个视频我刚刚看完，评价**已经发到聊天里了**（约 {round(age)} 秒前）。\n"
+                    "- 上下文里那条消息可能慢半拍才显示——**就算还没看到它，"
+                    "也不要调 watch_video_link / watch_video / parse_bilibili_video**，"
+                    "再调只会拿到一模一样的缓存结果，白等几十秒。\n"
+                    "- 直接接着我的评价说话，或者回应他后面的消息。"
+                )
             cleaned = [
                 item for item in items
-                if not (isinstance(item, dict) and SPOKE_HEADER in _item_text(item))
+                if not (isinstance(item, dict) and item.get("item_type") == "SystemMessageItem" and (
+                    SPOKE_HEADER in _item_text(item) or SPOKE_HEADER_MUSIC in _item_text(item)
+                ))
             ]
             cleaned.append(_make_system_item(text))
             self.ctx.logger.info(
-                "看视频：已注入 Planner「评价已发出别重看」（%.0f 秒前发的，会话 %s）",
-                age, sid[:12],
+                "%s：已注入 Planner「评价已发出别%s」（%.0f 秒前发的，会话 %s）",
+                "听歌" if _kind == "music" else "看视频",
+                "重听" if _kind == "music" else "重看", age, sid[:12],
             )
             return {"action": "continue", "modified_kwargs": {**kwargs, "items": cleaned}}
         except Exception as exc:  # noqa: BLE001
@@ -1778,6 +3087,26 @@ class SeePlugin(MaiBotPlugin):
             dict[str, Any]: 改写后整体带回 modified_kwargs。
         """
         try:
+            # 2026-12-31：自动直发兜底关着时，不把 Planner 的 reply 改成 wait
+            cfg_f = self._cfg()
+            sid_f = str(kwargs.get("session_id") or kwargs.get("stream_id") or "")
+            watcher_off = (
+                not self._direct_send_enabled(cfg_f)
+                or not getattr(getattr(cfg_f, "plugin", None), "enabled", True)
+                or str(getattr(getattr(cfg_f, "detect", None), "trigger_mode", "mention_or_private")) == "off"
+                or bool(sid_f and (getattr(self, "_pending", None) or {}).get(sid_f))
+            )
+            _store_f = getattr(self, "_store", None)
+            if not watcher_off and _store_f is not None:
+                try:
+                    watcher_off = _store_f.cooldown_left(float(cfg_f.detect.cooldown_seconds)) > 0
+                except Exception:  # noqa: BLE001
+                    watcher_off = False
+            if watcher_off:
+                sid = str(kwargs.get("session_id") or kwargs.get("stream_id") or "")
+                if sid:
+                    self._bare_suppress.pop(sid, None)
+                return {"action": "continue"}
             sid = str(kwargs.get("session_id") or kwargs.get("stream_id") or "")
             ts = self._bare_suppress.get(sid) if sid else None
             if ts is None:
@@ -1814,17 +3143,946 @@ class SeePlugin(MaiBotPlugin):
                 self.ctx.logger.warning("看视频：Planner 改 wait 失败（忽略）%s", exc)
             return {"action": "continue"}
 
+    # ---------------- Planner 纠偏：模型把网易云链接误发给视频工具时改路由 ----------------
+
+    @HookHandler(
+        "maisaka.planner.after_response",
+        name="see_route_music_tool",
+        description="模型惯性调了 watch_video_link 但 url 是网易云音乐链接时，改写成 watch_music_link",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.LATE,
+        error_policy=ErrorPolicy.SKIP,
+        timeout_ms=1000,
+    )
+    async def route_music_tool(self, **kwargs: Any) -> dict[str, Any]:
+        """2026-12-31（v0.7.0）：v0.6.9 把工具拆成视频/音乐两个后，模型仍常按旧习惯调 watch_video_link 传网易云链接。
+
+        这里在 Planner 输出工具调用之后、执行之前纠偏：只改工具名，参数原样保留；
+        B站/抖音视频链接、普通回复、wait 一律不动。
+        """
+        try:
+            output_items = kwargs.get("output_items")
+            if not isinstance(output_items, list):
+                return {"action": "continue"}
+            new_items: list[Any] = []
+            changed = False
+            for item in output_items:
+                if isinstance(item, dict) and item.get("item_type") == "FunctionCallItem":
+                    tool_call = item.get("tool_call") or {}
+                    if str(tool_call.get("func_name") or "") == "watch_video_link":
+                        args = dict(tool_call.get("args") or {})
+                        url = str(args.get("url") or "")
+                        try:
+                            mref = MU.find_music(url) if url else None
+                        except Exception:  # noqa: BLE001
+                            mref = None
+                        if mref is not None:
+                            replaced = dict(item)
+                            replaced["tool_call"] = {**tool_call, "func_name": "watch_music_link", "args": args}
+                            new_items.append(replaced)
+                            changed = True
+                            try:
+                                self.ctx.logger.info(
+                                    "看视频：工具路由纠偏 watch_video_link→watch_music_link（url=%s）",
+                                    url[:80],
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
+                            continue
+                new_items.append(item)
+            if not changed:
+                return {"action": "continue"}
+            return {"action": "continue", "modified_kwargs": {**kwargs, "output_items": new_items}}
+        except Exception as exc:  # noqa: BLE001
+            try:
+                if "SHUTTING_DOWN" not in str(exc):
+                    self.ctx.logger.warning("看视频：工具路由纠偏失败（忽略）%s", exc)
+            except Exception:  # noqa: BLE001
+                pass
+            return {"action": "continue"}
+
+    # ---------------- Planner 兜底：刚看完/听完的回复保住详略 ----------------
+
+    @HookHandler(
+        "maisaka.planner.after_response",
+        name="see_keep_review_detail",
+        description="刚看完视频/听完歌时，保住完整感受：过短的简短表达升为正常回复，并把完整内容补进回复意图",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.LATE,
+        error_policy=ErrorPolicy.SKIP,
+        timeout_ms=1000,
+    )
+    async def keep_review_detail(self, **kwargs: Any) -> dict[str, Any]:
+        """2026-12-31（v0.6.4）：不让看/听完的评价被 Planner 压成一句话。
+
+        只对刚成功调过 watch_video_link 的同一会话、下一份 reply 调用生效，一次就消费掉；
+        不改宿主代码：reply_style 由「简短表达」升为宿主已有的「正常回复」，
+        reply_intent 在原意图后面补上完整感受（她自己刚生成的文字）和 3~5 句的自然引导。
+        过期、没回复（wait）或正常聊天都不碰。
+        """
+        try:
+            sid = str(kwargs.get("session_id") or kwargs.get("stream_id") or "")
+            table = getattr(self, "_watch_review_details", None)
+            if not sid or not isinstance(table, dict) or sid not in table:
+                return {"action": "continue"}
+            entry = table.get(sid)
+            if not isinstance(entry, dict) or time.time() - float(entry.get("ts") or 0.0) > WATCH_REPLY_TTL_SECONDS:
+                for k in [k for k, v in table.items() if v is entry]:
+                    table.pop(k, None)
+                return {"action": "continue"}
+            output_items = kwargs.get("output_items")
+            if not isinstance(output_items, list):
+                return {"action": "continue"}
+            answer = str(entry.get("answer") or "").strip()
+            if not answer:
+                return {"action": "continue"}
+            ref_text = answer[:REVIEW_INTENT_MAX_ANSWER]
+            if len(answer) > REVIEW_INTENT_MAX_ANSWER:
+                ref_text += "…"
+            kind = str(entry.get("kind") or "video")
+            # 2026-12-31（v0.6.8）：按配置页「回答风格」分档；brief 保持原长度，detailed/deep 才放宽。
+            try:
+                _ans_cfg = getattr(self._cfg(), "answer", None)
+                _ans_style = str(getattr(_ans_cfg, "style", "brief") or "brief").strip().lower()
+            except Exception:  # noqa: BLE001
+                _ans_style = "brief"
+            if _ans_style not in ("brief", "detailed", "deep"):
+                _ans_style = "brief"
+            guide = _build_review_guide(kind, _ans_style, ref_text)
+            new_items: list[Any] = []
+            changed = False
+            for item in output_items:
+                if isinstance(item, dict) and item.get("item_type") == "FunctionCallItem":
+                    tool_call = item.get("tool_call") or {}
+                    fn = str(tool_call.get("func_name") or "")
+                    if fn == "wait":
+                        # 她这轮选择不回复/等新消息：评价参考不沿用，免得污染后面的正常回复
+                        for k in [k for k, v in table.items() if v is entry]:
+                            table.pop(k, None)
+                        return {"action": "continue"}
+                    if fn == "reply":
+                        args = dict(tool_call.get("args") or {})
+                        orig_style = str(args.get("reply_style") or "")
+                        if orig_style in ("", "简短表达"):
+                            args["reply_style"] = "正常回复"
+                        intent = str(args.get("reply_intent") or "").strip()
+                        # v0.6.7：清掉 Planner 从历史 reply 里抄来的旧引导/旧参考，避免重复两遍
+                        _raw_len = len(intent)
+                        _cut = len(intent)
+                        for _mk in REVIEW_GUIDE_MARKERS:
+                            _i = intent.find(_mk)
+                            if _i != -1 and _i < _cut:
+                                _cut = _i
+                        if _cut < len(intent):
+                            intent = intent[:_cut].strip()
+                        _stripped = _raw_len - len(intent)
+                        args["reply_intent"] = (intent + "\n\n" + guide) if intent else guide
+                        replaced = dict(item)
+                        replaced["tool_call"] = {**tool_call, "args": args}
+                        new_items.append(replaced)
+                        changed = True
+                        continue
+                new_items.append(item)
+            if not changed:
+                return {"action": "continue"}
+            for k in [k for k, v in table.items() if v is entry]:
+                table.pop(k, None)
+            # 2027-01-01（v0.8.4）：这次 reply 确实就是看完视频后的评价 → 挂上同步引用原视频消息。
+            if kind == "video":
+                self._arm_direct_video_quote(sid)
+            self.ctx.logger.info(
+                "看视频：保住完整评价(%s) reply_style=%s→%s，补全意图参考 %d 字%s",
+                kind, orig_style or "(空)", args.get("reply_style"), len(ref_text),
+                ("，清掉历史复制的旧引导 %d 字" % _stripped) if _stripped else "",
+            )
+            return {"action": "continue", "modified_kwargs": {**kwargs, "output_items": new_items}}
+        except Exception as exc:  # noqa: BLE001
+            if "SHUTTING_DOWN" not in str(exc):
+                self.ctx.logger.warning("看视频：保住完整评价失败（忽略）%s", exc)
+            return {"action": "continue"}
+
+    def _forget_sync_review_state(self, stream_id: str) -> None:
+        """2027-01-01（v0.8.5）：同会话开始处理另一条视频/音乐时，作废上一条尚未被 Planner 用掉的
+        评价参考、摘汇报词标记和同步引用目标。
+
+        否则上一条 A 刚同步看完、Planner 还没来得及 reply；下一条 B 转后台或失败后，
+        旧参考和旧引用目标会劫持针对 B 的回复。只清本会话的待定状态，不碰历史/缓存/发送记录。
+        """
+        sid = str(stream_id or "").strip()
+        if not sid:
+            return
+        details = getattr(self, "_watch_review_details", None)
+        if isinstance(details, dict):
+            ent = details.get(sid)
+            for k in [k for k, v in list(details.items()) if k == sid or (ent is not None and v is ent)]:
+                details.pop(k, None)
+        pending = getattr(self, "_watch_reply_pending", None)
+        if isinstance(pending, dict):
+            pending.pop(sid, None)
+        for name in ("_direct_video_quote_target", "_direct_video_quote_armed", "_direct_video_quote_ready"):
+            table = getattr(self, name, None)
+            if isinstance(table, dict):
+                ent = table.get(sid)
+                for k in [k for k, v in list(table.items()) if k == sid or (ent is not None and v is ent)]:
+                    table.pop(k, None)
+
+    def _remember_review_detail(self, kwargs: dict[str, Any], stream_id: str, kind: str, answer: str) -> None:
+        """2026-12-31（v0.6.4）：记下这次看完/听完的完整感受，等 Planner 的 reply 调用时保住详略。
+
+        现场（14:54、14:56）：工具已经把 200~258 字的完整感受给 Planner，但 Planner
+        按群聊习惯选了 reply_style=简短表达，只把回复意图写成一句「点出最乐的梗」；
+        宿主 Replyer 的简短模板又要求「1-2 句短句」，最后只剩 38~58 字。
+        这里把完整感受按会话记几分钟，由 keep_review_detail 钩子升级回复风格并补全意图。
+        """
+        table = getattr(self, "_watch_review_details", None)
+        if not isinstance(table, dict):
+            table = {}
+            self._watch_review_details = table
+        now = time.time()
+        for k in [k for k, v in table.items()
+                  if not isinstance(v, dict) or now - float(v.get("ts") or 0.0) > WATCH_REPLY_TTL_SECONDS]:
+            table.pop(k, None)
+        entry: dict[str, Any] = {"ts": now, "kind": kind, "answer": str(answer or "")}
+        keys = {
+            stream_id,
+            str(kwargs.get("stream_id") or ""),
+            str(kwargs.get("session_id") or ""),
+            str(kwargs.get("chat_id") or ""),
+        }
+        for k in keys:
+            if k:
+                table[k] = entry
+
+    def _remember_watch_reply_pending(self, kwargs: dict[str, Any], stream_id: str) -> None:
+        """2026-12-31（v0.6.8）：只有真正成功、且是本次新跑出的评价，才给后续 Replyer 打「可按需摘汇报词」标记。
+
+        以前在工具入口、冷却/额度/成败检查之前就打标记：冷却被挡、失败返回、另一个在途调用等待(fresh=False)
+        都会留下标记，可能误摘之后 unrelated 的回复。现在挪到成功结果返回处，与 `_remember_review_detail` 同步。
+        """
+        if not stream_id:
+            return
+        wp = getattr(self, "_watch_reply_pending", None)
+        if not isinstance(wp, dict):
+            wp = {}
+            self._watch_reply_pending = wp
+        now = time.time()
+        for _k in [k for k, v in wp.items() if now - float(v) > WATCH_REPLY_TTL_SECONDS]:
+            wp.pop(_k, None)
+        for _k in (stream_id, str(kwargs.get("stream_id") or ""), str(kwargs.get("session_id") or ""), str(kwargs.get("chat_id") or "")):
+            if _k:
+                wp[_k] = now
+
+    # ---------------- 长视频后台评价引用原视频消息（v0.8.1，2026-12-31） ----------------
+
+    def _remember_video_link_message(
+        self, kwargs: dict[str, Any], message: Any, ref: Any, *, directed: bool | None = None,
+    ) -> None:
+        """记录发来视频链接的那条消息的 ID（会话 + ref.key -> message_id）。
+
+        2026-12-31（v0.8.1）：后台长视频评价要引用原视频消息，但 Planner 调工具时只带 url/question，
+        不带消息 ID；所以在收消息钩子里提前记下来（模板开启与否都记）。
+        """
+        try:
+            if not isinstance(message, dict):
+                return
+            mid = str(message.get("message_id") or message.get("msg_id")
+                      or message.get("platform_message_id") or "").strip()
+            if not mid:
+                return
+            ref_key = str(getattr(ref, "key", "") or "").strip()
+            if not ref_key:
+                return
+            sids = {
+                str(message.get("stream_id") or "").strip(),
+                str(message.get("session_id") or "").strip(),
+                str(kwargs.get("stream_id") or "").strip(),
+            }
+            sids.discard("")
+            if not sids:
+                return
+            table = getattr(self, "_link_msg_ids", None)
+            if not isinstance(table, dict):
+                table = {}
+                self._link_msg_ids = table
+            now = time.time()
+            for sid in sids:
+                per = table.get(sid)
+                if not isinstance(per, dict):
+                    per = {}
+                    table[sid] = per
+                for k in [k for k, v in per.items()
+                          if not isinstance(v, dict) or now - float(v.get("ts") or 0.0) > 3600.0]:
+                    per.pop(k, None)
+                ent: dict[str, Any] = {"message_id": mid, "ts": now}
+                if directed is not None:
+                    # 2027-01-01（v0.8.6）：这条分享有没有真的 @ 她；标题含她昵称只算宿主提及，不算 @。
+                    ent["directed"] = bool(directed)
+                per[ref_key] = ent
+                if len(per) > 20:
+                    for k in sorted(per, key=lambda k: float((per.get(k) or {}).get("ts") or 0.0))[:len(per) - 20]:
+                        per.pop(k, None)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _video_link_message_id(self, stream_id: str, ref_key: str) -> str:
+        """取发来这个视频链接的消息 ID；没有记录/已过期返回空串。"""
+        table = getattr(self, "_link_msg_ids", None)
+        if not isinstance(table, dict):
+            return ""
+        per = table.get(str(stream_id or "").strip())
+        if not isinstance(per, dict):
+            return ""
+        ent = per.get(str(ref_key or "").strip())
+        if not isinstance(ent, dict):
+            return ""
+        if time.time() - float(ent.get("ts") or 0.0) > 3600.0:
+            per.pop(str(ref_key or "").strip(), None)
+            return ""
+        return str(ent.get("message_id") or "").strip()
+
+    def _mark_recent_links_addressed(self, kwargs: dict[str, Any], message: Any) -> None:
+        """2027-01-01（v0.8.6）：收到明确找她的消息（如卡片后单独 @ 一句）时，把同会话刚分享的链接标成叫她看。"""
+        try:
+            if not isinstance(message, dict):
+                return
+            sids = {
+                str(message.get("stream_id") or "").strip(),
+                str(message.get("session_id") or "").strip(),
+                str(kwargs.get("stream_id") or "").strip(),
+            }
+            sids.discard("")
+            table = getattr(self, "_link_msg_ids", None)
+            if not isinstance(table, dict):
+                return
+            now = time.time()
+            for sid in sids:
+                per = table.get(sid)
+                if not isinstance(per, dict):
+                    continue
+                for ent in per.values():
+                    if isinstance(ent, dict) and now - float(ent.get("ts") or 0.0) <= 60.0:
+                        ent["directed"] = True
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _video_link_directed(self, stream_id: str, ref_key: str) -> bool | None:
+        """2027-01-01（v0.8.6）：这条视频分享是否明确叫她看；无记录返回 None（兼容旧调用，按明确叫她处理）。"""
+        table = getattr(self, "_link_msg_ids", None)
+        if not isinstance(table, dict):
+            return None
+        per = table.get(str(stream_id or "").strip())
+        if not isinstance(per, dict):
+            return None
+        ent = per.get(str(ref_key or "").strip())
+        if not isinstance(ent, dict) or "directed" not in ent:
+            return None
+        if time.time() - float(ent.get("ts") or 0.0) > 3600.0:
+            per.pop(str(ref_key or "").strip(), None)
+            return None
+        return bool(ent.get("directed"))
+
+    @staticmethod
+    def _outbound_text_of(message: Any) -> str:
+        """从宿主的序列化出站消息里取纯文本（优先 processed_plain_text）。"""
+        if not isinstance(message, dict):
+            return ""
+        txt = str(message.get("processed_plain_text") or "").strip()
+        if txt:
+            return txt
+        parts: list[str] = []
+        raw = message.get("raw_message")
+        if isinstance(raw, list):
+            for comp in raw:
+                if not isinstance(comp, dict) or str(comp.get("type") or "") != "text":
+                    continue
+                data = comp.get("data")
+                if isinstance(data, dict):
+                    parts.append(str(data.get("text") or data.get("data") or ""))
+                elif isinstance(data, str):
+                    parts.append(data)
+        return "".join(parts).strip()
+
+    @HookHandler(
+        "send_service.before_send",
+        name="see_quote_bg_review_first",
+        description="后台长视频评价：第一条气泡引用原视频链接消息，后续气泡不引用",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.LATE,
+        error_policy=ErrorPolicy.SKIP,
+        timeout_ms=1000,
+    )
+    async def quote_bg_review_first(self, **kwargs: Any) -> dict[str, Any]:
+        """2026-12-31（v0.8.1）：只给后台评价的第一条气泡挂 QQ 引用，引用原视频链接消息。
+
+        宿主 send.text 能力不接受 reply_message_id；但 send_service.before_send 钩子的
+        kwargs 有 set_reply / reply_message_id 可改写。`_speak_review_parts` 在发第一条前
+        登记 (会话, 文本, 目标消息 ID)，本钩子只认领**同会话 + 文本完全一致**的那一条发出去，
+        写入 set_reply=True + reply_message_id 后立刻消费掉；第二三条气泡不会命中。
+        """
+        try:
+            cfg = self._cfg()
+            if not getattr(getattr(cfg, "plugin", None), "enabled", True):
+                return {"action": "continue"}
+            if not bool(getattr(getattr(cfg, "answer", None), "quote_video_reply", True)):
+                return {"action": "continue"}
+            message = kwargs.get("message")
+            if not isinstance(message, dict):
+                return {"action": "continue"}
+            sid = str(message.get("session_id") or "").strip()
+            if not sid:
+                return {"action": "continue"}
+            table = getattr(self, "_bg_quote_pending", None)
+            if not isinstance(table, dict) or sid not in table:
+                return {"action": "continue"}
+            ent = table.get(sid)
+            if not isinstance(ent, dict):
+                table.pop(sid, None)
+                return {"action": "continue"}
+            if time.time() - float(ent.get("ts") or 0.0) > BG_QUOTE_TTL_SECONDS:
+                if table.get(sid) is ent:
+                    table.pop(sid, None)
+                return {"action": "continue"}
+            target = str(ent.get("target") or "").strip()
+            want = " ".join(str(ent.get("text") or "").split())
+            got = " ".join(self._outbound_text_of(message).split())
+            if not target:
+                if table.get(sid) is ent:
+                    table.pop(sid, None)
+                return {"action": "continue"}
+            if not want or got != want:
+                return {"action": "continue"}
+            # 只要第一条：命中立即消费；后续气泡没有待引用记录，不会被引用
+            if table.get(sid) is ent:
+                table.pop(sid, None)
+            if bool(kwargs.get("set_reply")) and kwargs.get("reply_message_id"):
+                return {"action": "continue"}
+            modified = {**kwargs, "set_reply": True, "reply_message_id": target}
+            self.ctx.logger.info(
+                "看视频：后台评价第一条按引用回复原视频消息 %s（会话 %s）", target, sid[:12]
+            )
+            return {"action": "continue", "modified_kwargs": modified}
+        except Exception as exc:  # noqa: BLE001
+            if "SHUTTING_DOWN" not in str(exc):
+                self.ctx.logger.warning("看视频：后台评价引用处理失败（忽略）%s", exc)
+            return {"action": "continue"}
+
+    # ---------------- 工具路同步看完：普通 reply 也强制引用原视频消息（v0.8.4，2027-01-01） ----------------
+
+    def _remember_direct_video_quote_target(self, kwargs: dict[str, Any], stream_id: str, ref_key: str) -> bool:
+        """2027-01-01（v0.8.4）：fresh 看完一个视频、还没轮到 Planner 选 reply 时，记下它来自哪条消息。
+
+        只服务工具路同步返回（约 45 秒内看完）后由普通 `reply` 直接发出的评价：
+        这类回复不受 v0.8.1 后台直发引用的照顾，宿主的随机引用又基本不会选中长评价。
+        """
+        try:
+            cfg = self._cfg()
+            if not getattr(getattr(cfg, "plugin", None), "enabled", True):
+                return False
+            if not bool(getattr(getattr(cfg, "answer", None), "quote_video_reply", True)):
+                return False
+            keys = {
+                str(stream_id or "").strip(),
+                str(kwargs.get("stream_id") or "").strip(),
+                str(kwargs.get("session_id") or "").strip(),
+                str(kwargs.get("chat_id") or "").strip(),
+            }
+            keys.discard("")
+            if not keys or not str(ref_key or "").strip():
+                return False
+            target = ""
+            for k in keys:
+                target = self._video_link_message_id(k, ref_key)
+                if target:
+                    break
+            if not target:
+                return False
+            table = getattr(self, "_direct_video_quote_target", None)
+            if not isinstance(table, dict):
+                table = {}
+                self._direct_video_quote_target = table
+            now = time.time()
+            for k in [k for k, v in table.items()
+                      if not isinstance(v, dict) or now - float(v.get("ts") or 0.0) > WATCH_REPLY_TTL_SECONDS]:
+                table.pop(k, None)
+            entry = {"target": target, "ref": str(ref_key), "ts": now}
+            for k in keys:
+                table[k] = entry
+            # 新看了一条：上一次还没出站的同步引用登记作废，免得张冠李戴。
+            for arming in ("_direct_video_quote_armed", "_direct_video_quote_ready"):
+                old = getattr(self, arming, None)
+                if isinstance(old, dict):
+                    for k in keys:
+                        old.pop(k, None)
+            self.ctx.logger.debug(
+                "看视频：同步看完，评价将引用原视频消息 %s（会话 %s）", target, str(stream_id or "")[:12]
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            if "SHUTTING_DOWN" not in str(exc):
+                self.ctx.logger.warning("看视频：记同步评价引用目标失败（忽略）%s", exc)
+            return False
+
+    def _arm_direct_video_quote(self, sid: str) -> bool:
+        """Planner 已把这次 reply 确定为看完视频后的评价：转入待定稿状态。"""
+        try:
+            sid = str(sid or "").strip()
+            cfg = self._cfg()
+            if (not getattr(getattr(cfg, "plugin", None), "enabled", True)
+                    or not bool(getattr(getattr(cfg, "answer", None), "quote_video_reply", True))):
+                for name in ("_direct_video_quote_target", "_direct_video_quote_armed", "_direct_video_quote_ready"):
+                    table = getattr(self, name, None)
+                    if isinstance(table, dict):
+                        ent = table.get(sid)
+                        for k in [k for k, v in list(table.items()) if k == sid or (ent is not None and v is ent)]:
+                            table.pop(k, None)
+                return False
+            table = getattr(self, "_direct_video_quote_target", None)
+            if not sid or not isinstance(table, dict) or sid not in table:
+                return False
+            ent = table.get(sid)
+            if not isinstance(ent, dict) or time.time() - float(ent.get("ts") or 0.0) > WATCH_REPLY_TTL_SECONDS:
+                for k in [k for k, v in table.items() if v is ent]:
+                    table.pop(k, None)
+                return False
+            target = str(ent.get("target") or "").strip()
+            for k in [k for k, v in table.items() if v is ent]:
+                table.pop(k, None)
+            if not target:
+                return False
+            now = time.time()
+            armed = getattr(self, "_direct_video_quote_armed", None)
+            if not isinstance(armed, dict):
+                armed = {}
+                self._direct_video_quote_armed = armed
+            for k in [k for k, v in armed.items()
+                      if not isinstance(v, dict) or now - float(v.get("ts") or 0.0) > DIRECT_VIDEO_QUOTE_TTL_SECONDS]:
+                armed.pop(k, None)
+            armed[sid] = {"target": target, "ts": now}
+            self.ctx.logger.debug("看视频：同步评价已确定由 reply 发出，待定稿后引用原视频消息 %s", target)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            if "SHUTTING_DOWN" not in str(exc):
+                self.ctx.logger.warning("看视频：挂同步评价引用目标失败（忽略）%s", exc)
+            return False
+
+    @HookHandler(
+        "maisaka.replyer.after_response",
+        name="see_quote_direct_video_reply_response",
+        description="同步看完视频的正式评价定稿后，登记整条与首段文本，等首条气泡出站时挂原视频引用",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.LATE,
+        error_policy=ErrorPolicy.SKIP,
+        timeout_ms=800,
+    )
+    async def remember_direct_video_quote_on_response(self, **kwargs: Any) -> dict[str, Any]:
+        """2027-01-01（v0.8.4）：只登记，不改 Replyer 一个字；进度确认/失败文案不挂引用。"""
+        try:
+            cfg = self._cfg()
+            if not getattr(getattr(cfg, "plugin", None), "enabled", True):
+                return {"action": "continue"}
+            sid = str(kwargs.get("session_id") or kwargs.get("stream_id") or "").strip()
+            response = str(kwargs.get("response") or "")
+            if not sid or not response.strip():
+                return {"action": "continue"}
+            if not bool(getattr(getattr(cfg, "answer", None), "quote_video_reply", True)):
+                # 配置页关了引用：连目标一起清掉这条的登记，免得关开关期间残留、又开回来时旧状态复活。
+                for name in ("_direct_video_quote_target", "_direct_video_quote_armed", "_direct_video_quote_ready"):
+                    table = getattr(self, name, None)
+                    if isinstance(table, dict):
+                        ent = table.get(sid)
+                        for k in [k for k, v in list(table.items()) if k == sid or (ent is not None and v is ent)]:
+                            table.pop(k, None)
+                return {"action": "continue"}
+            armed = getattr(self, "_direct_video_quote_armed", None)
+            if not isinstance(armed, dict) or sid not in armed:
+                return {"action": "continue"}
+            ent = armed.get(sid)
+            if not isinstance(ent, dict):
+                armed.pop(sid, None)
+                return {"action": "continue"}
+            if time.time() - float(ent.get("ts") or 0.0) > DIRECT_VIDEO_QUOTE_TTL_SECONDS:
+                armed.pop(sid, None)
+                return {"action": "continue"}
+            target = str(ent.get("target") or "").strip()
+            # 这次 Replyer 调用已经有非空定稿：无论挂不挂引用，arm 都只属于它，立即消费。
+            for k in [k for k, v in list(armed.items()) if v is ent]:
+                armed.pop(k, None)
+            if not target:
+                return {"action": "continue"}
+            if _is_video_non_review(response) or _looks_like_watch_progress_ack(response):
+                self.ctx.logger.debug("看视频：同步回复是失败文案/进度确认，不挂原视频引用")
+                return {"action": "continue"}
+            variants = [response]
+            trimmed = _strip_report_opener(response)
+            if trimmed and trimmed != response:
+                variants.append(trimmed)
+            texts: list[str] = []
+            loose: list[str] = []
+            for v in variants:
+                full = _direct_quote_norm(v)
+                if full and full not in texts:
+                    texts.append(full)
+                full_loose = _progress_ack_norm(v)
+                if full_loose and full_loose not in loose:
+                    loose.append(full_loose)
+            if not texts and not loose:
+                return {"action": "continue"}
+            now = time.time()
+            ready = getattr(self, "_direct_video_quote_ready", None)
+            if not isinstance(ready, dict):
+                ready = {}
+                self._direct_video_quote_ready = ready
+            for k in list(ready):
+                fresh = [e for e in ready.get(k, [])
+                         if isinstance(e, dict) and now - float(e.get("ts") or 0.0) <= DIRECT_VIDEO_QUOTE_TTL_SECONDS]
+                if fresh:
+                    ready[k] = fresh
+                else:
+                    ready.pop(k, None)
+            bucket = ready.setdefault(sid, [])
+            bucket.append({"target": target, "texts": texts, "loose": loose, "ts": now})
+            if len(bucket) > 8:
+                del bucket[:-8]
+            self.ctx.logger.info(
+                "看视频：同步评价定稿（%d 字），首条出站将引用原视频消息 %s（会话 %s）",
+                len(response), target, sid[:12],
+            )
+            return {"action": "continue"}
+        except Exception as exc:  # noqa: BLE001
+            if "SHUTTING_DOWN" not in str(exc):
+                self.ctx.logger.warning("看视频：登记同步评价引用失败（忽略）%s", exc)
+            return {"action": "continue"}
+
+    @HookHandler(
+        "send_service.before_send",
+        name="see_quote_direct_video_reply_send",
+        description="同步看完视频的普通直回评价：只给第一条文字气泡挂原视频消息引用，后续气泡与别的消息不动",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.LATE,
+        error_policy=ErrorPolicy.SKIP,
+        timeout_ms=1000,
+    )
+    async def quote_direct_video_reply_on_send(self, **kwargs: Any) -> dict[str, Any]:
+        """2027-01-01（v0.8.4）：和 v0.8.1 的后台评价引用同样在出站口写 set_reply/reply_message_id。
+
+        宿主普通 reply 的引用是按群聊概率抽签，长评价几乎不会中；这里只认刚定稿的同步视频评价：
+        整条、去掉汇报词后的整条，以及它们在去掉标点后的连续前缀（宿主把长评价拆成多气泡，
+        首条可能很短或丢句号也认）。命中第一条即消费；表情、别的消息、后续气泡不会命中。
+        """
+        try:
+            cfg = self._cfg()
+            if not getattr(getattr(cfg, "plugin", None), "enabled", True):
+                return {"action": "continue"}
+            if not bool(getattr(getattr(cfg, "answer", None), "quote_video_reply", True)):
+                for name in ("_direct_video_quote_target", "_direct_video_quote_armed", "_direct_video_quote_ready"):
+                    table_off = getattr(self, name, None)
+                    if isinstance(table_off, dict) and table_off:
+                        table_off.clear()
+                return {"action": "continue"}
+            message = kwargs.get("message")
+            if not isinstance(message, dict):
+                return {"action": "continue"}
+            sid = str(message.get("session_id") or "").strip()
+            if not sid:
+                return {"action": "continue"}
+            ready = getattr(self, "_direct_video_quote_ready", None)
+            if not isinstance(ready, dict) or not ready.get(sid):
+                return {"action": "continue"}
+            now = time.time()
+            fresh = [e for e in ready.get(sid, [])
+                     if isinstance(e, dict) and str(e.get("target") or "").strip()
+                     and now - float(e.get("ts") or 0.0) <= DIRECT_VIDEO_QUOTE_TTL_SECONDS]
+            if not fresh:
+                ready.pop(sid, None)
+                return {"action": "continue"}
+            ready[sid] = fresh
+            got = _direct_quote_norm(self._outbound_text_of(message))
+            if not got:
+                return {"action": "continue"}
+            got_loose = _progress_ack_norm(got)
+            hit_index = -1
+            for i, ent in enumerate(fresh):
+                if got in [str(x) for x in (ent.get("texts") or [])]:
+                    hit_index = i
+                    break
+                # 2027-01-01（v0.8.5）：宿主拆出的首条气泡可能很短（如「笑死我了」），也可能少了句号。
+                # 只匹配「从评价开头起」的连续前缀；命中第一条即消费，不再把首行当成可独立命中的精确候选。
+                if len(got_loose) >= 4:
+                    for candidate in ent.get("loose") or []:
+                        cand = str(candidate or "")
+                        if cand.startswith(got_loose):
+                            hit_index = i
+                            break
+                if hit_index >= 0:
+                    break
+            if hit_index < 0:
+                return {"action": "continue"}
+            hit = fresh.pop(hit_index)
+            if fresh:
+                ready[sid] = fresh
+            else:
+                ready.pop(sid, None)
+            target = str(hit.get("target") or "").strip()
+            already = str(kwargs.get("reply_message_id") or "").strip()
+            if bool(kwargs.get("set_reply")) and already == target:
+                self.ctx.logger.info(
+                    "看视频：同步评价第一条已被宿主引用原视频消息 %s（会话 %s）", target, sid[:12]
+                )
+                return {"action": "continue"}
+            if already and already != target:
+                self.ctx.logger.info(
+                    "看视频：同步评价第一条原引用 %s，改回引用原视频消息 %s（会话 %s）",
+                    already, target, sid[:12],
+                )
+            modified = {**kwargs, "set_reply": True, "reply_message_id": target}
+            self.ctx.logger.info(
+                "看视频：同步评价第一条按引用回复原视频消息 %s（会话 %s）", target, sid[:12]
+            )
+            return {"action": "continue", "modified_kwargs": modified}
+        except Exception as exc:  # noqa: BLE001
+            if "SHUTTING_DOWN" not in str(exc):
+                self.ctx.logger.warning("看视频：同步评价引用处理失败（忽略）%s", exc)
+            return {"action": "continue"}
+
+    @HookHandler(
+        "send_service.before_send",
+        name="see_drop_stale_watch_ack_send",
+        description="后台评价开始直发后，拦下 Replyer 排队到此刻才出站的「在看了/等我回来」进度气泡",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.LATE,
+        error_policy=ErrorPolicy.SKIP,
+        timeout_ms=800,
+    )
+    async def drop_stale_watch_ack_on_send(self, **kwargs: Any) -> dict[str, Any]:
+        """2027-01-01（v0.8.3）：出站前的最后一道核对，接住「生成时还没看完、发出时已看完」的竞态。
+
+        `drop_stale_watch_ack_on_response` 在 Replyer 给出最终文本时若后台还没开始发，会先把
+        整句进度确认记进 `_watch_progress_acks`。宿主之后把它拆成若干气泡发出，每个气泡都经
+        `send_service.before_send`；此时若 `_bg_review_sent_at` 已落下（后台 VLM 先看完了），
+        就 abort 这个迟到的气泡，整段确认都不会在评价之后补发。
+
+        放行：后台评价还没开始发（其他消息/在看了确认可以先回）；不是登记过的进度确认；
+        插件自己正在发的后台评价气泡（`_bg_review_sending` 保护）。只拦短句进度话术，不拦正式评价。
+        """
+        try:
+            cfg = self._cfg()
+            if not getattr(getattr(cfg, "plugin", None), "enabled", True):
+                return {"action": "continue"}
+            message = kwargs.get("message")
+            if not isinstance(message, dict):
+                return {"action": "continue"}
+            sid = str(message.get("session_id") or "").strip()
+            if not sid:
+                return {"action": "continue"}
+            now = time.time()
+            sent_table = getattr(self, "_bg_review_sent_at", None)
+            sent_at = float((sent_table or {}).get(sid) or 0.0) if isinstance(sent_table, dict) else 0.0
+            stale_sent = (not sent_at) or (now - sent_at > BG_ACK_STALE_SECONDS)
+            acks = getattr(self, "_watch_progress_acks", None)
+            if not isinstance(acks, dict) or not acks:
+                return {"action": "continue"}
+            for k in list(acks):
+                fresh = [e for e in acks.get(k, [])
+                         if isinstance(e, dict) and now - float(e.get("ts") or 0.0) <= BG_ACK_STALE_SECONDS]
+                if fresh:
+                    acks[k] = fresh
+                else:
+                    acks.pop(k, None)
+            entries = acks.get(sid)
+            if not entries:
+                return {"action": "continue"}
+            raw = self._outbound_text_of(message)
+            norm = _progress_ack_norm(raw)
+            if not norm:
+                return {"action": "continue"}
+            # 插件自己的后台评价气泡绝不能被当成「迟到的确认」拦掉。
+            active = getattr(self, "_bg_review_sending", None)
+            if isinstance(active, dict) and norm in (active.get(sid) or set()):
+                return {"action": "continue"}
+            # 2027-01-01（v0.8.5）：确认是宿主按原句顺序拆出的气泡，必须从「尚未送达的开头」起匹配。
+            # 旧版用任意子串包含：提前正常送达后登记永不删除，之后普通短回复「收到/等我/评价」
+            # 都会在后台评价发出后的 60 秒内被误 abort。
+            hit = None
+            for e in entries:
+                rem = str(e.get("remaining") if e.get("remaining") is not None else (e.get("norm") or ""))
+                if len(norm) >= 2 and rem.startswith(norm):
+                    hit = e
+                    break
+            if hit is None:
+                return {"action": "continue"}
+            remaining = str(hit.get("remaining") if hit.get("remaining") is not None else (hit.get("norm") or ""))
+            remaining = remaining[len(norm):]
+            if remaining:
+                hit["remaining"] = remaining
+            else:
+                try:
+                    entries.remove(hit)
+                except ValueError:
+                    pass
+                if entries:
+                    acks[sid] = entries
+                else:
+                    acks.pop(sid, None)
+            if stale_sent:
+                # 后台评价还没开始发（或旧时间戳已过期）：这个气泡是提前到达的确认，照常放行；
+                # 已送达的部分已从 remaining 扣掉，全部送完登记即消失，后续普通回复不会再被误拦。
+                return {"action": "continue"}
+            self.ctx.logger.info(
+                "看视频：后台评价已在 %.1fs 前开始发出，拦下迟到的进度气泡（%d 字）",
+                now - sent_at, len(raw),
+            )
+            return {
+                "action": "abort",
+                "custom_result": {
+                    "reason": (
+                        "这条视频后台已经看完、评价刚发到聊天里了；"
+                        "「还在看/等我回来」这句进度话已经过时，别再补发。"
+                        "没有别的要补充就 wait；想接着说就直接针对评价内容正常聊。"
+                    ),
+                },
+            }
+        except Exception as exc:  # noqa: BLE001
+            if "SHUTTING_DOWN" not in str(exc):
+                self.ctx.logger.warning("看视频：出站拦截过时进度确认失败（忽略）%s", exc)
+            return {"action": "continue"}
+
+    # ---------------- 工具：长视频转后台 / 工具软超时交接（v0.8.0，2026-12-31） ----------------
+
+    def _video_long_threshold_seconds(self, cfg: Any) -> float:
+        """工具路长视频转后台的时长阈值（秒）；0 = 关闭。
+
+        取「长视频转后台（分钟）」与当前档位分段秒数的较小值（>0 时）：
+        standard 分段线 900s（15 分钟）、deep 480s（8 分钟）、quick 不分段只看配置；
+        这样 deep 档的 8 分钟以上视频也会提前转后台，不会等同步工具跑多段撞 60 秒。
+        """
+        try:
+            minutes = float(getattr(getattr(cfg, "detect", None), "long_video_direct_minutes", 15.0) or 0.0)
+        except Exception:  # noqa: BLE001
+            minutes = 15.0
+        if minutes <= 0:
+            return 0.0
+        limit = minutes * 60.0
+        try:
+            depth_key = str(getattr(getattr(cfg, "frames", None), "read_depth", "standard") or "standard")
+            depth = depth_of(depth_key)
+            if getattr(depth, "chunk_seconds", 0) and depth.chunk_seconds > 0:
+                limit = min(limit, float(depth.chunk_seconds))
+        except Exception:  # noqa: BLE001
+            pass
+        return limit
+
+    @staticmethod
+    def _tool_soft_timeout_seconds(cfg: Any) -> float:
+        """工具同步等待的软超时（秒）；0 = 关闭。默认 45s，给宿主 60s 硬上限留余量。"""
+        try:
+            v = float(getattr(getattr(cfg, "detect", None), "tool_soft_timeout_seconds", 45.0) or 0.0)
+            return max(0.0, min(v, 55.0))
+        except Exception:  # noqa: BLE001
+            return 45.0
+
+    async def _probe_video_duration(self, ref: Any, cfg: Any) -> float | None:
+        """轻量预探测视频时长（只解析元信息，不取字幕/直链/抽帧）。
+
+        2026-12-31（v0.8.0）：工具路超过阈值的长视频先探测时长，避免进同步等待。
+        失败返回 None（调用方按原来的同步路径继续），不挡正常看视频。
+        """
+        try:
+            cred = self._credential()
+            budget = getattr(cfg, "budget", None)
+            cred_cfg = getattr(cfg, "credential", None)
+            info = await RS.resolve(
+                ref, cred,
+                quality=int(getattr(budget, "prefer_quality", 16) or 16),
+                want_subtitle=False,
+                want_url=False,
+                timeout=5.0,
+                douyin_cookie=str(getattr(cred_cfg, "douyin_cookie", "") or ""),
+            )
+            dur = float(getattr(info, "duration", 0.0) or 0.0)
+            return dur if dur > 0 else None
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.warning("看视频：预探测时长失败（按同步路径继续）%s", exc)
+            return None
+
+    def _start_bg_watch(self, key: str, ref: Any, stream_id: str, ask: str, cfg: Any,
+                        task: asyncio.Task | None = None, quote_target: str | None = None) -> bool:
+        """登记并启动后台观看任务；同一缓存键已在后台则返回 False（不重复启动）。"""
+        table = getattr(self, "_bg_watch", None)
+        if not isinstance(table, dict):
+            table = {}
+            self._bg_watch = table
+        if key in table:
+            return False
+        # 新视频转后台/软超时交接：上一条同步评价的待定参考和旧引用目标立即作废，别劫持这次回复。
+        self._forget_sync_review_state(stream_id)
+        ref_key = str(getattr(ref, "key", "") or "")
+        if quote_target is None:
+            quote_target = self._video_link_message_id(stream_id, ref_key)
+        table[key] = {
+            "started": time.time(), "ref": ref_key, "ask": str(ask or ""),
+            "quote_target": str(quote_target or ""),
+        }
+        self._spawn(self._bg_watch_task(key, ref, stream_id, ask, cfg, task, str(quote_target or "")))
+        return True
+
+    async def _bg_watch_task(self, key: str, ref: Any, stream_id: str, ask: str, cfg: Any,
+                             task: asyncio.Task | None = None, quote_target: str = "") -> None:
+        """后台看长视频 / 接住软超时的同步任务，跑完以后台直发把评价发出去（v0.8.0）。
+
+        - 不改宿主、不依赖 Planner 再调工具；后台跑完直接 `_speak_review_parts` 发 2~3 条气泡；
+        - 失败/未预期异常会发一句失败文案，不静默消失；
+        - 不写 `_watch_review_details` / `_watch_reply_pending`，避免 Planner 下一轮再补一遍评价；
+        - 成功后写 `_mark_spoke(stream_id, "video")`，后续提醒 Planner 别重看。
+        """
+        ref_key = str(getattr(ref, "key", "") or "")
+        try:
+            if task is not None:
+                answer, fresh, _fc = await task
+            else:
+                answer, fresh, _fc = await self.watch(ref, stream_id, ask=ask)
+            if not fresh:
+                self.ctx.logger.info("看视频：后台任务跳过发送（fresh=False，已有别的调用方负责）%s", ref_key)
+                return
+            answer = str(answer or "").strip() or "这个视频我没看完…"
+            self.ctx.logger.info(
+                "看视频：后台任务拿到结果 %s（%d 字），开始后台直发", ref_key, len(answer)
+            )
+            delivered = await self._speak_review_parts(stream_id, answer, quote_target=quote_target)
+            if delivered is False:
+                self.ctx.logger.warning("看视频：后台评价没有送达，不记「已说过」%s", ref_key)
+                return
+            if not _is_video_non_review(answer):
+                self._mark_spoke(stream_id, "video", ref_key)
+            self.ctx.logger.info("看视频：后台任务已发送评价 %s", ref_key)
+        except asyncio.CancelledError:
+            self.ctx.logger.info("看视频：后台任务被取消 %s", ref_key)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.error("看视频：后台任务异常 %s %s", ref_key, exc)
+            try:
+                await self._speak(stream_id, "这个视频我没看完…")
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            table = getattr(self, "_bg_watch", None)
+            if isinstance(table, dict):
+                table.pop(key, None)
+
     # ---------------- 工具 ----------------
 
     @Tool(
         "watch_video_link",
         description=(
-            "真正看一遍视频的画面，然后用自己的话说出视频里发生了什么。"
+            "只看 B站/抖音视频：真正看一遍视频画面（抽帧 + CC 字幕/无字幕时转写 + 评论区热评），"
+            "然后用自己的话说出视频里讲了什么、有哪些画面、原话或笑点。"
+            "⚠️ 不看网易云音乐，也看不了网易云音乐——聊天里传来网易云单曲卡片/链接时，别调这个，改调 watch_music_link。"
             "和 parse_bilibili_video 的区别：那个只拿标题/简介/官方AI总结，"
             "很多视频没有AI总结，那个就只会返回空；这个会真的抽帧看画面。"
-            "所以：想聊视频内容、想知道「画面里是什么」「讲了什么」时用这个；"
+            "所以：想聊 B站/抖音视频内容、想知道「画面里是什么」「讲了什么」「有什么梗」时用这个；"
             "只想快速确认视频标题和UP主时用那个。"
-            "耗时几十秒到几分钟。想了解视频内容时优先用这个，别用 parse_bilibili_video。"
+            "短视频一般几十秒内返回；长视频（超过阈值、deep 档超过分段线）会自动转后台慢慢看，"
+            "工具会先返回「已放后台」，看完后插件会直接把评价发出来，不用你再调工具。"
+            "耗时几十秒到几分钟；想了解视频内容时优先用这个，别用 parse_bilibili_video。"
             "⚠️ 如果聊天里已经发出过你看完视频的评价（你自己发的那条解析消息），"
             "直接接着那条评价聊，**别再调这个**——再调只会拿到一模一样的缓存结果。"
         ),
@@ -1832,7 +4090,7 @@ class SeePlugin(MaiBotPlugin):
             ToolParameterInfo(
                 name="url",
                 param_type=ToolParamType.STRING,
-                description="B站视频链接、BV号、av号，或抖音分享链接",
+                description="B站视频链接、BV号、av号，或抖音分享链接/分享文案",
                 required=True,
             ),
             ToolParameterInfo(
@@ -1844,7 +4102,7 @@ class SeePlugin(MaiBotPlugin):
         ],
     )
     async def tool_watch_video_link(self, **kwargs: Any) -> dict[str, Any]:
-        """给模型用的工具入口。
+        """给模型用的视频工具入口（B站/抖音；收到网易云链接时保留旧兼容，转交听歌）。
 
         Args:
             **kwargs: url / question。
@@ -1866,10 +4124,13 @@ class SeePlugin(MaiBotPlugin):
                 ref = LD.find_video(u)
                 if ref:
                     break
+        mref = None
         if ref is None:
+            mref = MU.find_music(url)
+        if ref is None and mref is None:
             return {
                 "ok": False,
-                "message": "这不是一个能认出来的视频链接（支持B站和抖音分享链接）。",
+                "message": "这不是一个能认出来的链接（支持B站视频、抖音分享链接和网易云音乐单曲链接）。",
             }
         stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "")
 
@@ -1878,8 +4139,11 @@ class SeePlugin(MaiBotPlugin):
         # 模型可能连环调 watch_video_link，一天额度瞬间烧完。
         # 手动 /see 仍然放行（明确意图），只约束模型自主调用。
         store = self._store
-        if store is not None:
+        try:
             cfg = self._cfg()
+        except Exception:  # noqa: BLE001
+            cfg = None
+        if store is not None:
             left = store.cooldown_left(float(cfg.detect.cooldown_seconds))
             if left > 0:
                 return {
@@ -1888,27 +4152,121 @@ class SeePlugin(MaiBotPlugin):
                     "note": "别连着调，先跟对方聊刚才那个。",
                 }
 
+        if mref is not None:
+            return await self._tool_music_call(mref, stream_id, kwargs, question, "watch_video_link")
+
+        # 新的一次视频请求已通过入口校验：先作废同会话上一条还没被回复消费的同步评价状态。
+        self._forget_sync_review_state(stream_id)
+
+        # 2026-12-31（v0.8.0）：工具路两道保护，防宿主 plugin.invoke_tool 60 秒硬超时
+        #   1) 长视频（超时长阈值 / deep 超分段阈值）直接转后台看+后台直发；
+        #   2) 同步等最多 tool_soft_timeout_seconds（默认 45s），超时把正在跑的任务交给后台继续等并直发。
+        #   后台已有任务时，新视频请求也进后台排队，避免同步调用卡在 _semaphore 后面超时。
+        cache_key = self._video_cache_key(ref, stream_id, cfg, question)
+        cached = None
+        if store is not None:
+            try:
+                cached = store.get(cache_key, float(cfg.budget.cache_ttl_hours))
+            except Exception:  # noqa: BLE001
+                cached = None
+        has_cache = bool(cached is not None and getattr(cached, "answer", ""))
+        table = getattr(self, "_bg_watch", None)
+        if not isinstance(table, dict):
+            table = {}
+            self._bg_watch = table
+        # 软超时预算从工具入口开始算（含预探测/解析耗时），保证工具整体在宿主 60 秒硬上限内返回
+        soft = self._tool_soft_timeout_seconds(cfg)
+        started = time.monotonic()
+        if not has_cache:
+            if cache_key in table:
+                self.ctx.logger.info("看视频：%s 已在后台看着，重复调用直接返回", ref.key)
+                return {
+                    "ok": True,
+                    "message": "这个视频已经在后台看着了，看完我会直接把评价发出来。",
+                    "note": "已经在后台跑了，别再调 watch_video_link，也别自己编视频内容；这轮可以 wait 或只回一句还在看。",
+                }
+            if table:
+                if self._start_bg_watch(cache_key, ref, stream_id, question, cfg):
+                    self.ctx.logger.info("看视频：后台任务在跑，新视频 %s 也转后台排队", ref.key)
+                return {
+                    "ok": True,
+                    "message": "前面还有个视频在后台看，这个我也排到后台了，看完会直接把评价发出来。",
+                    "note": "已经排到后台了，别再调 watch_video_link，也别自己编视频内容；这轮可以 wait 或只回一句还在看。",
+                }
+            long_limit = self._video_long_threshold_seconds(cfg)
+            if long_limit > 0 and getattr(self, "_ffmpeg", ""):
+                dur = await self._probe_video_duration(ref, cfg)
+                if dur is not None and dur > long_limit:
+                    if self._start_bg_watch(cache_key, ref, stream_id, question, cfg):
+                        self.ctx.logger.info(
+                            "看视频：%s 时长 %.0fs 超过阈值 %.0fs，转后台看+后台直发",
+                            ref.key, dur, long_limit,
+                        )
+                    return {
+                        "ok": True,
+                        "message": f"这个视频比较长（约 {int(round(dur / 60.0))} 分钟），我已经放到后台慢慢看了，看完会直接把评价发出来。",
+                        "note": "已经交给后台看了，看完我会自己说；别再调 watch_video_link，也别自己编视频内容，这轮可以 wait 或只回一句还在看。",
+                    }
+
+        task = asyncio.create_task(self.watch(ref, stream_id, ask=question))
+        timed_out = False
         try:
-            answer, fresh, from_cache = await self.watch(ref, stream_id, ask=question)
-            if not fresh:
-                answer = f"（这个之前看过了）{answer}"
+            if soft > 0:
+                remain = max(0.01, soft - (time.monotonic() - started))
+                try:
+                    answer, fresh, from_cache = await asyncio.wait_for(asyncio.shield(task), timeout=remain)
+                except asyncio.TimeoutError:
+                    timed_out = True
+            else:
+                answer, fresh, from_cache = await task
         except Exception as exc:  # noqa: BLE001
             self.ctx.logger.warning("watch_video_link 失败：%s", exc)
             return {
                 "ok": False,
                 "message": f"看视频失败：{exc}",
             }
+        if timed_out:
+            if task.done():
+                try:
+                    answer, fresh, from_cache = task.result()
+                    timed_out = False
+                except Exception as exc:  # noqa: BLE001
+                    self.ctx.logger.warning("watch_video_link 失败：%s", exc)
+                    return {"ok": False, "message": f"看视频失败：{exc}"}
+            if timed_out:
+                if self._start_bg_watch(cache_key, ref, stream_id, question, cfg, task=task):
+                    self.ctx.logger.info(
+                        "看视频：%s 同步等待超过 %.0fs 软超时，转后台继续等并直发", ref.key, soft
+                    )
+                return {
+                    "ok": True,
+                    "message": "这个视频比预期慢，我已经让它在后台继续看，看完了会直接把评价发出来。",
+                    "note": "已经在后台继续看了，看完我会自己说；别再调 watch_video_link，也别自己编视频内容，这轮可以 wait 或只回一句还在看。",
+                }
+        if not fresh:
+            answer = f"（之前已经看过这个，以下是已有的感受）{answer}"
 
         # ⚠️ watch() 在失败时也会返回一句人话（「这个视频我打不开…」），
         # 那是**发出去的回复**，不是工具结果。工具结果要带明确标记，
         # 否则模型读到一句「没看成」，会以为工具失败了、不再往下追。
-        failed = answer.strip() in _FAILURE_TEXTS
+        # 2027-01-01（v0.8.5）：额度拒绝/太长拒绝不是「看完了的评价」，不能当 fresh 成功给 Planner 写评价参考。
+        failed = _is_video_non_review(answer)
+        if not failed and fresh:
+            self._remember_review_detail(kwargs, stream_id, "video", answer)
+            self._remember_watch_reply_pending(kwargs, stream_id)
+            self._remember_direct_video_quote_target(kwargs, stream_id, str(getattr(ref, "key", "") or ""))
+        try:
+            _style = str(self._cfg().answer.style or "")
+        except Exception:  # noqa: BLE001
+            _style = ""
         return {
             "ok": not failed,
             "message": answer,
             "note": (
-                "视频看完了，下面是你看完后想说的话。还没发出去，你需要自己说出来给对方听。"
-                if not failed and fresh and not from_cache
+                "视频的内容和你的感受都在上面了。还没发出去，你需要自己说出来给对方听；"
+                + _tool_review_guide("video", _style)
+                + "上面 message 里是你的参考，别整段照抄，挑最想说的两三处用自己的话自然说；reply_style 用「正常回复」。"
+                if not failed and fresh
                 else ("这个视频已经发出去了/正在发，你不用再说一遍。"
                 if not failed
                 else "没看成。可以换个链接再试，或者直接告诉对方没看成。")
@@ -1917,11 +4275,126 @@ class SeePlugin(MaiBotPlugin):
             ),
         }
 
+    async def _tool_music_call(self, mref: Any, stream_id: str, kwargs: dict[str, Any],
+                              question: str, tool_name: str = "watch_music_link") -> dict[str, Any]:
+        """听网易云单曲并返回工具结果（watch_music_link 专用；旧 watch_video_link 收到音乐链接也走这里）。
+
+        不做冷却校验（调用前各自检查），保留记忆/摘词标记；回复形态按当前回答风格（brief/detailed/deep）给出。
+
+        Args:
+            mref: 网易云歌曲引用。
+            stream_id: 会话 ID。
+            kwargs: 工具原始参数（用于取 session_id 等）。
+            question: 对方的具体问题（可为空）。
+            tool_name: 日志/兼容用的工具名。
+
+        Returns:
+            dict[str, Any]: ok/message/note。
+        """
+        # 新的一次听歌请求：先作废同会话上一条未消费的同步评价状态（避免失败时旧视频参考残留）。
+        self._forget_sync_review_state(stream_id)
+        # 网易云：读完歌词和评论区，给出听后评价
+        try:
+            answer, fresh, from_cache = await self.watch_music(mref, stream_id, ask=question)
+            if not fresh:
+                answer = f"（之前已经听过这首，以下是已有的感受）{answer}"
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.warning("听歌：%s 失败：%s", tool_name, exc)
+            return {"ok": False, "message": f"听歌失败：{exc}"}
+        failed = _is_music_failure(answer) or answer.strip() in _FAILURE_TEXTS
+        if not failed and fresh:
+            self._remember_review_detail(kwargs, stream_id, "music", answer)
+            self._remember_watch_reply_pending(kwargs, stream_id)
+        try:
+            _style = str(self._cfg().answer.style or "")
+        except Exception:  # noqa: BLE001
+            _style = ""
+        return {
+            "ok": not failed,
+            "message": answer,
+            "note": (
+                "这首歌的听后感受都在上面了。还没发出去，你需要自己说出来给对方听；"
+                + _tool_review_guide("music", _style)
+                + "上面 message 里是你的参考，别整段照抄、别写成乐评或播报，用自己的话自然说；reply_style 用「正常回复」。"
+                if not failed and fresh
+                else ("这首已经发出去了/正在发，你不用再说一遍。"
+                if not failed
+                else "没听成。可以换个链接再试，或者直接告诉对方没听成。")
+                if not failed
+                else "没听成。可以换个链接再试，或者直接告诉对方没听成。"
+            ),
+        }
+
+    @Tool(
+        "watch_music_link",
+        description=(
+            "专管网易云音乐单曲：听一首网易云音乐，然后用自己的话说出听后感受（聊天里的网易云音乐卡片/链接都用这个，别调 watch_video_link）。"
+            "会读歌曲信息、歌词（有翻译也带上）和评论区热评；"
+            "纯音乐/纯伴奏或没歌词时还会分析音轨（节奏快慢、明暗、起伏）和频谱图。"
+            "不抽帧看视频、不占视频每日额度，耗时一般几秒到几十秒。"
+            "想聊网易云单曲「好不好听」「歌词讲了什么」「评论区在聊什么」时用这个。"
+            "⚠️ 如果聊天里已经发出过你听完这首歌的评价（你自己发的那条），"
+            "直接接着那条评价聊，**别再调这个**——再调只会拿到一模一样的缓存结果。"
+        ),
+        parameters=[
+            ToolParameterInfo(
+                name="url",
+                param_type=ToolParamType.STRING,
+                description="网易云音乐单曲链接（music.163.com / y.music.163.com / 163cn.tv 短链），或 QQ 网易云卡片的分享文案",
+                required=True,
+            ),
+            ToolParameterInfo(
+                name="question",
+                param_type=ToolParamType.STRING,
+                description="对方具体想知道什么，比如「歌词讲了什么」「评论区在聊什么」",
+                required=False,
+            ),
+        ],
+    )
+    async def tool_watch_music_link(self, **kwargs: Any) -> dict[str, Any]:
+        """给模型用的工具入口（只处理网易云音乐单曲；视频请用 watch_video_link）。
+
+        Args:
+            **kwargs: url / question。
+
+        Returns:
+            dict[str, Any]: ok/message/note。
+        """
+        url = str(kwargs.get("url") or "")
+        question = str(kwargs.get("question") or "")
+        cleaned = url.replace("\u200b", "").replace("\ufeff", "").strip()
+        mref = MU.find_music(cleaned) if cleaned else None
+        if mref is None and cleaned:
+            import re as _re
+            for u in _re.findall(r"https?://[^\s<>\"']+", cleaned):
+                mref = MU.find_music(u)
+                if mref is not None:
+                    break
+        if mref is None:
+            return {
+                "ok": False,
+                "message": "这不是一个能认出来的网易云音乐单曲链接（支持 music.163.com / y.music.163.com 单曲链接、163cn.tv 短链，或 QQ 里的网易云分享文案）；B站/抖音视频请用 watch_video_link。",
+                "note": "别硬猜歌名或歌词；确认是网易云单曲链接再试，视频请改用 watch_video_link。",
+            }
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "")
+        store = self._store
+        if store is not None:
+            cfg = self._cfg()
+            left = store.cooldown_left(float(cfg.detect.cooldown_seconds))
+            if left > 0:
+                return {
+                    "ok": False,
+                    "message": f"刚看过/听过一个，还要等 {int(left)} 秒才能再试。",
+                    "note": "别连着调，先跟对方聊刚才那个。",
+                }
+        return await self._tool_music_call(mref, stream_id, kwargs, question, "watch_music_link")
+
+
     # ---------------- 命令 ----------------
 
     @Command(
         "see",
-        description="看一个B站或抖音视频",
+        description="看一个B站或抖音视频，或听一首网易云音乐",
         pattern=r"^/see(?![_ ]+(?:login|logout|status|help)\b)[_ ]+(?P<url>\S+)(?:\s+(?P<question>.+))?$",
         intercept_message_level=1,
     )
@@ -1937,17 +4410,32 @@ class SeePlugin(MaiBotPlugin):
         if not stream_id:
             return
         ref = LD.find_video(url)
-        if ref is None:
-            await self._notice(stream_id, "这个链接我认不出来…发个B站或抖音的分享链接？")
+        mref = MU.find_music(url) if ref is None else None
+        if ref is None and mref is None:
+            await self._notice(stream_id, "这个链接我认不出来…发个B站、抖音或网易云音乐的分享链接？")
             return
+        if mref is not None:
+            self._forget_sync_review_state(stream_id)
+            await self._speak(stream_id, "等我去听听…")
+            answer, _fresh, _fc = await self.watch_music(mref, stream_id, ask=question)
+            if _fresh is False:
+                self.ctx.logger.info("听歌：/see 等待了已有任务，评价由原调用方发送，不重复发 %s", mref.key)
+                return
+            sent = await self._speak(stream_id, answer)
+            if sent is not False and not _is_music_failure(answer):
+                self._mark_spoke(stream_id, "music", str(getattr(mref, "key", "") or ""))
+            return
+        self._forget_sync_review_state(stream_id)
         await self._speak(stream_id, "等我看一下…")
         answer, _fresh, _fc = await self.watch(ref, stream_id, ask=question)
+        if _fresh is False:
+            self.ctx.logger.info("看视频：/see 等待了已有任务，评价由原调用方发送，不重复发 %s", ref.key)
+            return
         # /see 是用户明确要求，缓存命中也要回给他看
-        await self._speak(stream_id, answer)
+        sent = await self._speak(stream_id, answer)
         # 和 _handle 一样记账：窗口内告诉 Planner 别重调 watch 工具。
-        if (answer or "").strip() not in _FAILURE_TEXTS:
-            self._spoke_at[stream_id] = time.time()
-            self._prune_spoke()
+        if sent is not False and not _is_video_non_review(answer):
+            self._mark_spoke(stream_id, "video", str(getattr(ref, "key", "") or ""))
 
     @Command(
         "see_help",
@@ -1965,7 +4453,7 @@ class SeePlugin(MaiBotPlugin):
         if not stream_id:
             return
         await self._notice(stream_id, "\n".join([
-            "/see <B站/抖音链接>  看这个视频",
+            "/see <B站/抖音/网易云链接>  看这个视频，或听这首歌看评价",
             "/see_login      扫码登录B站（取字幕要用）",
             "/see_logout     退出登录",
             "/see_status     今天看了几个、花了多少",
