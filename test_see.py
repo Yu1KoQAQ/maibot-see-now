@@ -1523,7 +1523,7 @@ def test_douyin() -> None:
         check("图片统一成JPEG", _img.format, "JPEG")
 
     manifest = _json.loads((Path(__file__).parent / "_manifest.json").read_text(encoding="utf-8"))
-    check("清单版本升到 0.8.6", manifest.get("version"), "0.8.6")
+    check("清单版本升到 0.8.7", manifest.get("version"), "0.8.7")
     check_true("清单描述提到抖音", "抖音" in manifest.get("description", ""))
     check_true("清单描述提到网易云", "网易云" in manifest.get("description", ""))
 
@@ -5526,6 +5526,73 @@ def test_optional_unaddressed_video_watch():
         PLX._HOST_IS_BOT_SELF, PLX._HOST_BOT_ACCOUNTS = orig_self, orig_accounts
 
 
+# ==================== 40) 听歌频谱图 str 路径读图回归（v0.8.7，2027-01-01）====================
+def test_string_path_image_encoding_v087():
+    """听歌把频谱图路径以 str 传给 VS.describe，to_base64 必须接受 str；否则所有带频谱图的歌都会在最后一步失败。"""
+    import asyncio as _asyncio
+    import base64 as _base64
+    import shutil as _shutil
+    import tempfile as _tempfile
+    import frames as FR
+    import vision as VS
+
+    tmp = Path(_tempfile.mkdtemp(prefix="see-v087-"))
+    try:
+        from PIL import Image
+        jpg = tmp / "spectrogram.jpg"
+        Image.new("RGB", (32, 16), (42, 99, 170)).save(jpg, "JPEG")
+        raw = jpg.read_bytes()
+        enc_path = FR.to_base64(jpg)
+        enc_str = FR.to_base64(str(jpg))
+        check_true("40 Path 频谱图可编码", bool(enc_path) and len(enc_path) > 50)
+        check_true("40 str 频谱图也可编码且非空", bool(enc_str) and enc_str == enc_path)
+        check("40 str 编码可还原原始文件字节", _base64.b64decode(enc_str), raw)
+        check("40 不存在的 str 返回空串", FR.to_base64(str(tmp / "missing.jpg")), "")
+        check("40 不存在的 Path 返回空串", FR.to_base64(tmp / "missing2.jpg"), "")
+
+        captured: dict = {}
+
+        class _Ctx:
+            async def call_capability(self, capability, **kwargs):
+                captured["capability"] = capability
+                captured["kwargs"] = kwargs
+                return {"success": True, "response": "听完啦，节奏很轻快", "usage": {"total_tokens": 123}, "model": "fake"}
+
+        async def _run(paths):
+            captured.clear()
+            return await VS.describe(_Ctx(), paths, prompt="听歌", system="", task_name="vlm")
+
+        # 现场：plugin.py 的 _music_pipeline 传 frame_paths=[spec_path]，spec_path 是 str
+        res_str = _asyncio.run(_run([str(jpg)]))
+        check("40 str 频谱图能送进 VLM 不再报读不出来", res_str.frames, 1)
+        msgs = captured.get("kwargs", {}).get("prompt") or []
+        content = msgs[-1].get("content") if msgs else []
+        imgs = [p for p in content if isinstance(p, dict) and p.get("type") == "image"]
+        check("40 str 频谱图确实作为 image 发送", len(imgs), 1)
+        check("40 图片 base64 与文件一致", (imgs[0].get("image_base64") if imgs else ""), enc_str)
+        check("40 image_format 保持 jpeg", (imgs[0].get("image_format") if imgs else ""), "jpeg")
+        check("40 str 频谱图调用拿到正文", res_str.text, "听完啦，节奏很轻快")
+        # Path 调用继续正常
+        res_path = _asyncio.run(_run([jpg]))
+        check("40 Path 频谱图继续正常", res_path.frames, 1)
+        # 真不存在的文件仍要严格失败，不能退回静默少图
+        failed = ""
+        try:
+            _asyncio.run(_run([str(tmp / "missing3.jpg")]))
+        except VS.VisionError as exc:
+            failed = str(exc)
+        check_true("40 缺失图片仍严格报 VisionError", "读不出来" in failed and "missing3.jpg" in failed)
+
+        # 源码契约：根因在 to_base64 接收 str，且在公共函数修一次覆盖所有调用方
+        here = Path(__file__).parent
+        fsrc = (here / "frames.py").read_text(encoding="utf-8")
+        vsrc = (here / "vision.py").read_text(encoding="utf-8")
+        check_true("40 to_base64 支持 Path|str 并统一转 Path", "def to_base64(path: Path | str) -> str:" in fsrc and "Path(path).read_bytes()" in fsrc)
+        check_true("40 vision 仍逐帧严格检查编码结果", "data = to_base64(path)" in vsrc and "if failed_paths:" in vsrc and "不能假装看到了" in vsrc)
+    finally:
+        _shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     """跑全部测试。
 
@@ -5571,6 +5638,7 @@ def main() -> int:
         ("同步评价引用原视频与引用开关", test_direct_video_quote_and_toggle),
         ("v085 审计修复回归", test_audit_fixes_v085),
         ("没@她的视频只给感兴趣再看软提醒", test_optional_unaddressed_video_watch),
+        ("v087 听歌频谱图str路径读图回归", test_string_path_image_encoding_v087),
     ]
     for name, func in tests:
         before = len(FAILED)

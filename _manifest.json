@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "local.whale.see",
-  "version": "0.8.6",
+  "version": "0.8.7",
   "name": "看完再说",
   "description": "发个B站/抖音视频或网易云音乐链接，她真的看完/听完再说话。长视频分段逐段看、逐段记笔记；网易云歌曲会读歌词和评论区热评给出听后评价。",
   "author": {

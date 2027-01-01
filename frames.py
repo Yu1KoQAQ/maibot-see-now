@@ -443,11 +443,11 @@ def build_sheet(paths: Sequence[Path], out_path: Path, cols: int = 3) -> bool:
         return False
 
 
-def to_base64(path: Path) -> str:
+def to_base64(path: Path | str) -> str:
     """把图片转成 base64（送 vlm 用）。
 
     Args:
-        path: 图片路径。
+        path: 图片路径（Path 或 str；听歌频谱图传进来的是 str）。
 
     Returns:
         str: base64 字符串；失败返回空串。
@@ -455,6 +455,8 @@ def to_base64(path: Path) -> str:
     import base64
 
     try:
-        return base64.b64encode(path.read_bytes()).decode("ascii")
+        # 2027-01-01（v0.8.7）：原来直接 path.read_bytes()，听歌频谱图传的是 str
+        # 会 AttributeError 被吞成空串；v0.8.5 的严格校验随后让所有带频谱图的歌都失败。
+        return base64.b64encode(Path(path).read_bytes()).decode("ascii")
     except Exception:  # noqa: BLE001
         return ""
